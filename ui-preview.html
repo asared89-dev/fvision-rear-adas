@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rear-view ADAS HUD Preview</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:rgba(10,14,20,.78); --panel2:rgba(10,14,20,.82);
+    --line:#66e3a4; --warn:#ffb020; --danger:#ff4d4f; --ok:#39d98a; --text:#eef4fb; --muted:#9fb0c3;
+    --accent:#4cc9ff;
+  }
+  *{box-sizing:border-box;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  body{margin:0;background:#111;color:var(--text);display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px}
+  .wrap{width:min(1100px,100%)}
+  h1{font-size:20px;margin:0 0 6px 0;font-weight:650;letter-spacing:.2px}
+  p{margin:0 0 16px 0;color:var(--muted);font-size:13px}
+  .phone{
+    aspect-ratio:16/9; width:100%; background:#000; border-radius:18px; overflow:hidden; position:relative;
+    box-shadow:0 20px 70px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.08);
+  }
+  /* simulated road scene */
+  .scene{position:absolute;inset:0;background:
+    linear-gradient(to bottom,#1a2633 0%,#26384a 38%,#3a3a3a 38%,#2e2e2e 100%);}
+  .skyline{position:absolute;left:0;right:0;top:18%;height:20%;background:linear-gradient(to bottom,transparent,#1e2c3a)}
+  .road{position:absolute;left:50%;bottom:-5%;width:140%;height:78%;transform:translateX(-50%);
+    background:linear-gradient(to bottom,#5a5a5a,#2a2a2a); clip-path:polygon(46% 0,54% 0,100% 100%,0 100%);}
+  .lane-line{position:absolute;bottom:0;width:10px;height:70%;background:linear-gradient(to bottom,rgba(120,255,170,.0),rgba(120,255,170,.95));filter:blur(.2px)}
+  .lane-left{left:38%;transform:skewX(-18deg);transform-origin:bottom}
+  .lane-right{left:60%;transform:skewX(18deg);transform-origin:bottom}
+  .dash{position:absolute;left:50%;bottom:0;width:10px;height:70%;transform:translateX(-50%);
+    background:repeating-linear-gradient(to top, rgba(255,255,255,.95) 0 28px, rgba(255,255,255,0) 28px 56px);
+    clip-path:polygon(40% 0,60% 0,100% 100%,0 100%); opacity:.7}
+  .car{position:absolute;left:50%;bottom:22%;width:18%;aspect-ratio:1.6/1;transform:translateX(-50%);
+    background:linear-gradient(#6b7a8a,#3f4a57); border-radius:10px 10px 4px 4px; box-shadow:0 8px 18px rgba(0,0,0,.5)}
+  .car:before,.car:after{content:"";position:absolute;bottom:6%;width:16%;height:26%;background:#c33;border-radius:3px}
+  .car:before{left:10%}.car:after{right:10%}
+  .box{position:absolute;left:41%;bottom:20%;width:18%;height:26%;border:2px solid #4cc9ff;border-radius:6px;
+    box-shadow:0 0 0 1px rgba(0,0,0,.4), 0 0 18px rgba(76,201,255,.25)}
+  .box .tag{position:absolute;left:-2px;top:-24px;background:#4cc9ff;color:#041018;font-size:12px;font-weight:700;padding:3px 8px;border-radius:5px 5px 0 0}
+  .hud{position:absolute;inset:0;pointer-events:none}
+  .topbar{position:absolute;left:14px;right:14px;top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .brand{display:flex;align-items:center;gap:10px;background:var(--panel);padding:8px 12px;border-radius:12px;backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.08)}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  .brand b{font-size:14px;letter-spacing:.3px}
+  .brand span{font-size:12px;color:var(--muted)}
+  .pill{background:var(--panel);padding:8px 12px;border-radius:999px;font-size:12px;color:#d9efe3;border:1px solid rgba(255,255,255,.08);backdrop-filter:blur(8px)}
+  .pill strong{color:var(--ok)}
+  .banner{position:absolute;left:50%;top:12%;transform:translateX(-50%);padding:12px 22px;border-radius:14px;font-weight:800;letter-spacing:1px;
+    font-size:28px;color:#1a1200;background:linear-gradient(180deg,#ffd166,#ffb020);box-shadow:0 10px 30px rgba(0,0,0,.35);display:none}
+  .banner.show{display:block}
+  .banner.danger{color:#2a0000;background:linear-gradient(180deg,#ff8a8a,#ff4d4f)}
+  .stats{position:absolute;left:14px;bottom:14px;display:flex;gap:8px;flex-wrap:wrap;max-width:75%}
+  .chip{background:var(--panel);padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,.08);backdrop-filter:blur(8px);min-width:96px;min-height:56px;box-sizing:border-box;}
+  .chip .k{display:block;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}
+  .chip .v{display:block;font-size:15px;font-weight:700;margin-top:2px}
+  .chip.good .v{color:var(--ok)} .chip.warn .v{color:var(--warn)} .chip.bad .v{color:var(--danger)}
+  .controls{position:absolute;right:14px;bottom:14px;display:flex;flex-direction:column;gap:8px;pointer-events:auto}
+  .btn{background:var(--panel2);color:var(--text);border:1px solid rgba(255,255,255,.12);padding:12px 14px;min-height:56px;box-sizing:border-box;border-radius:12px;font-size:13px;font-weight:650;cursor:pointer;backdrop-filter:blur(8px)}
+  .btn.primary{background:rgba(36,87,60,.85);border-color:rgba(102,227,164,.35)}
+  .btn:active{transform:translateY(1px)}
+  .guide{position:absolute;left:50%;top:42%;width:22%;height:28%;transform:translateX(-50%);border:1px dashed rgba(255,255,255,.18);border-bottom:none;border-radius:10px 10px 0 0}
+  .vignette{position:absolute;inset:0;background:radial-gradient(ellipse at center,transparent 45%,rgba(0,0,0,.35) 100%)}
+  .legend{margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;font-size:12px;color:var(--muted)}
+  .legend div{background:#171c22;border:1px solid rgba(255,255,255,.06);padding:10px 12px;border-radius:10px}
+  .legend b{color:#eaf2fb}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>FVision Rear-view ADAS — HUD preview (matches built APK)</h1>
+  <p>Rear-camera ADAS with on-device AI: a self-learning lane-edge classifier + auto-calibrating lane fit, TFLite object detection with risk scoring, rear-collision and overtaking alerts, and lateral cut-in prediction. Click the buttons to simulate states.</p>
+  <div class="phone" id="phone">
+    <div class="scene">
+      <div class="skyline"></div>
+      <div class="road"></div>
+      <div class="dash"></div>
+      <div class="lane-line lane-left" id="laneL"></div>
+      <div class="lane-line lane-right" id="laneR"></div>
+      <div class="car"></div>
+      <div class="box" id="vehBox"><div class="tag" id="vehTag">car 0.87</div></div>
+      <div class="guide"></div>
+      <div class="vignette"></div>
+    </div>
+    <div class="hud">
+      <div id="liveDot" style="position:absolute;left:14px;top:12px;background:var(--panel);padding:6px 11px;border-radius:999px;color:var(--ok);font-size:14px;line-height:1">●</div>
+      <div class="topbar" id="topbar" style="display:none">
+        <div class="brand"><div class="dot" id="dot"></div><div><b>Rear ADAS Live</b><div><span id="camState">camera connected · 1280x720</span></div></div></div>
+        <div class="pill" id="pill">AI OK</div>
+      </div>
+      <div class="banner" id="banner">LANE DEPARTURE</div>
+      <div class="stats" id="stats" style="display:none">
+        <div class="chip good"><span class="k">Lane</span><span class="v" id="laneV">centered</span></div>
+        <div class="chip"><span class="k">Rear</span><span class="v" id="rearV">clear</span></div>
+        <div class="chip"><span class="k">Overtake</span><span class="v" id="otV">clear</span></div>
+        <div class="chip"><span class="k">Speed</span><span class="v" id="spdV">52 km/h</span></div>
+        <div class="chip"><span class="k">Objects</span><span class="v" id="objCntV">1</span></div>
+      </div>
+      <div class="controls">
+        <button class="btn" id="btnGear" onclick="toggleSettings()">Settings</button>
+        <div id="cfgBtns" style="display:none;flex-direction:column;gap:8px">
+        <button class="btn primary" id="btnAdas" onclick="toggleAdas()">ADAS ON</button>
+        <button class="btn primary" id="btnLdw" onclick="toggleLdw()">LDW ON</button>
+        <button class="btn" onclick="simRear()">Simulate Rear Collision</button>
+        <button class="btn" onclick="simOvertake()">Simulate Overtaking</button>
+        <button class="btn" onclick="simCutin()">Simulate Cut-in</button>
+        <button class="btn" onclick="simLdw()">Simulate LDW</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="legend">
+    <div><b>Clean driving view</b><br>Default UI hides all chrome for a full-screen view; tap <b>Settings</b> (bottom-right) to reveal brand, chips and controls. A tiny live-dot (green = streaming) stays visible.</div>
+    <div><b>AI lane detection + calibration</b><br>Online-learning 8-input neural net scores lane-edge candidates (trained live, saved across drives). Robust line fit gives lane width, horizon, and mounting bias; calibration confidence grows with scene quality.</div>
+    <div><b>Rear ADAS overlays</b><br>Lane lines from calibrated fit, TFLite SSD vehicle boxes with risk %, red rear-collision boxes, orange cut-in boxes, amber overtaking boxes, banners + beeps.</div>
+    <div><b>AI object risk + cut-in</b><br>Per-track risk score blends TTC, closing speed, proximity, size and lateral motion. Adjacent vehicles moving toward the ego lane trigger a predicted cut-in warning.</div>
+    <div><b>Robustness</b><br>Auto USB permission, preview watchdog/reconnect, frame-format autodetect, debug toggle, AI model persistence.</div>
+  </div>
+</div>
+<script>
+  let adas=true, ldwOn=true, settingsOpen=false, frames=1842, warnTimer=null;
+  const banner=document.getElementById('banner');
+  const vehBox=document.getElementById('vehBox'), vehTag=document.getElementById('vehTag');
+  function tick(){ if(!adas) return; frames+=3; }
+  setInterval(tick, 500);
+  function toggleSettings(){ settingsOpen=!settingsOpen;
+    document.getElementById('topbar').style.display=settingsOpen?'flex':'none';
+    document.getElementById('stats').style.display=settingsOpen?'flex':'none';
+    document.getElementById('cfgBtns').style.display=settingsOpen?'flex':'none';
+    document.getElementById('liveDot').style.display=settingsOpen?'none':'block';
+    document.getElementById('btnGear').textContent=settingsOpen?'Close':'Settings'; }
+  function toggleAdas(){ adas=!adas; document.getElementById('btnAdas').textContent='ADAS '+(adas?'ON':'OFF');
+    document.getElementById('dot').style.background=adas?'var(--ok)':'#888';
+    document.getElementById('camState').textContent=adas?'live · 14 fps · YUV420':'ADAS paused · preview only'; simClear(); }
+  function simRear(){ vehBox.style.left='41%'; vehBox.style.bottom='20%'; vehBox.style.width='18%'; vehBox.style.height='26%';
+    banner.textContent='⚠ REAR COLLISION 1.4s'; banner.className='banner show danger';
+    document.getElementById('rearV').textContent='closing 1.4s'; document.getElementById('rearV').style.color='var(--danger)';
+    vehTag.textContent='car 0.94 · 1.4s · 92%'; vehBox.style.borderColor='var(--danger)';
+    vehBox.style.boxShadow='0 0 24px rgba(255,77,79,.45)';
+    clearTimeout(warnTimer); warnTimer=setTimeout(simClear,2200); }
+  function simOvertake(){ vehBox.style.left='8%'; vehBox.style.bottom='24%'; vehBox.style.width='13%'; vehBox.style.height='24%';
+    banner.textContent='◀ OVERTAKING LEFT 1.1s'; banner.className='banner show';
+    document.getElementById('otV').textContent='LEFT 1.1s'; document.getElementById('otV').style.color='var(--warn)';
+    document.getElementById('objCntV').textContent='2';
+    vehTag.textContent='car 0.91 · 1.1s · 78%'; vehBox.style.borderColor='var(--warn)';
+    vehBox.style.boxShadow='0 0 20px rgba(255,176,32,.4)';
+    clearTimeout(warnTimer); warnTimer=setTimeout(simClear,2200); }
+  function simCutin(){ vehBox.style.left='26%'; vehBox.style.bottom='22%'; vehBox.style.width='15%'; vehBox.style.height='25%';
+    banner.textContent='◀ CUT-IN LEFT 1.2s'; banner.className='banner show';
+    banner.style.background='linear-gradient(180deg,#ffb27a,#ff8a3d)'; banner.style.color='#1a0d00';
+    document.getElementById('otV').textContent='cut-in L 1.2s'; document.getElementById('otV').style.color='var(--danger)';
+    document.getElementById('objCntV').textContent='2';
+    vehTag.textContent='car 0.88 · cut-in 1.2s · 86%'; vehBox.style.borderColor='#ff8a3d';
+    vehBox.style.boxShadow='0 0 22px rgba(255,138,61,.45)';
+    clearTimeout(warnTimer); warnTimer=setTimeout(simClear,2200); }
+  function toggleLdw(){ ldwOn=!ldwOn; document.getElementById('btnLdw').textContent='LDW '+(ldwOn?'ON':'OFF'); if(!ldwOn) simClear(); }
+  function simLdw(){ if(!ldwOn) return; banner.textContent='◀ LANE DEPARTURE'; banner.className='banner show';
+    document.getElementById('laneV').textContent='LEFT!'; document.getElementById('laneV').style.color='var(--warn)';
+    document.getElementById('laneL').style.background='linear-gradient(to bottom,rgba(255,176,32,.0),rgba(255,176,32,.95))';
+    clearTimeout(warnTimer); warnTimer=setTimeout(simClear,1800); }
+  function simClear(){ document.getElementById('pill').textContent='AI OK'; banner.className='banner'; banner.style.background=''; banner.style.color='';
+    document.getElementById('laneV').textContent='centered'; document.getElementById('laneV').style.color='var(--ok)';
+    document.getElementById('laneL').style.background='linear-gradient(to bottom,rgba(120,255,170,.0),rgba(120,255,170,.95))';
+    document.getElementById('rearV').textContent='clear'; document.getElementById('rearV').style.color='var(--ok)';
+    document.getElementById('otV').textContent='clear'; document.getElementById('otV').style.color='var(--ok)';
+    document.getElementById('objCntV').textContent='1';
+    vehBox.style.left='41%'; vehBox.style.bottom='20%'; vehBox.style.width='18%'; vehBox.style.height='26%';
+    vehTag.textContent='car 0.87'; vehBox.style.borderColor='#4cc9ff';
+    vehBox.style.boxShadow='0 0 18px rgba(76,201,255,.25)'; }
+  window.simCutin=simCutin;
+</script>
+</body>
+</html>

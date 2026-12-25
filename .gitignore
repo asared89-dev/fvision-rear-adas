@@ -1,0 +1,41 @@
+# Dependencies & Build
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+dist/
+build/
+.gradle/
+*.class
+*.apk
+*.aab
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.tmp
+*.log
+
+# --- project-specific ---
+.antigem/
+debug.keystore
+patch_*.py
+frame_dump.yuv
+releases/*.apk
+libs-tflite/*.aar
+libs-tflite/coco_ssd.zip
+libs-tflite/coco/
+libs-tflite/ssd_mobilenet_v2.tflite
+libs-tflite/detect.tflite
+libs-tflite/labels.txt
+libs-tflite/aar/jni/
+# Android SDK stub: commit only android.jar (build.sh AJAR path)
+sdk/*
+!sdk/android-10
+sdk/android-10/*
+!sdk/android-10/android.jar

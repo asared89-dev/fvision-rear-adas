@@ -1,0 +1,417 @@
+package com.fvision.localrec;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.view.View;
+
+/**
+ * HUD overlay drawn on top of the live GLES preview: lane lines, vehicle
+ * boxes and rear-collision / overtaking / lane-departure warning banners. Reads detector state directly, so it
+ * stays in sync with every processed frame.
+ */
+public class OverlayView extends View {
+    private static final int COLOR_LANE = 0xFF66E3A4;
+    private static final int COLOR_LANE_WARN = 0xFFFFB020;
+    private static final int COLOR_BOX = 0xFF4CC9FF;
+    private static final int COLOR_BOX_REAR = 0xFFFF4D4F;
+    private static final int COLOR_BOX_OVERTAKE = 0xFFFFB020;
+    private static final int COLOR_BOX_CUTIN = 0xFFFF8A3D;
+    private static final int COLOR_PERSON = 0xFFFFC857;
+    private static final int COLOR_BANNER = 0xFFFFB020;
+    private static final int COLOR_BANNER_DANGER = 0xFFFF4D4F;
+
+    private final LdwDetector ldw;
+    private final VehicleDetector vd;
+
+    private final Paint laneGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint lanePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint laneFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint boxFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tagPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tagText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint rulerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint rulerText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path lanePath = new Path();
+    private final RectF tmpRect = new RectF();
+
+    private volatile boolean adasOn = true;
+    private volatile boolean ldwOn = true;
+    /** Display is mirror-flipped (rear-cam view); overlay coords flip to match. */
+    private volatile boolean flipped = true;
+    private volatile boolean rulerOn = false;
+    private volatile boolean compact = false;
+
+    private long ldwHoldUntil = 0;
+    private int ldwSide = 0;
+    private long rearHoldUntil = 0;
+    private float rearTtc = -1f;
+    private float rearDist = -1f;
+    private long overtakeHoldUntil = 0;
+    private int overtakeSide = 0;
+    private float overtakeTtc = -1f;
+    private long cutInHoldUntil = 0;
+    private int cutInSide = 0;
+    private float cutInTtc = -1f;
+
+    public OverlayView(Context context, LdwDetector ldw, VehicleDetector vd) {
+        super(context);
+        this.ldw = ldw;
+        this.vd = vd;
+        setWillNotDraw(false);
+
+        laneGlow.setStyle(Paint.Style.STROKE);
+        laneGlow.setStrokeCap(Paint.Cap.ROUND);
+        laneGlow.setColor(0x3366E3A4);
+
+        lanePaint.setStyle(Paint.Style.STROKE);
+        lanePaint.setStrokeCap(Paint.Cap.ROUND);
+        lanePaint.setColor(COLOR_LANE);
+
+        laneFill.setStyle(Paint.Style.FILL);
+        laneFill.setColor(0x1466E3A4);
+
+        boxPaint.setStyle(Paint.Style.STROKE);
+        boxPaint.setStrokeCap(Paint.Cap.ROUND);
+        boxPaint.setColor(COLOR_BOX);
+
+        boxFill.setStyle(Paint.Style.FILL);
+        boxFill.setColor(0x1A4CC9FF);
+
+        tagPaint.setStyle(Paint.Style.FILL);
+
+        tagText.setColor(0xFF041018);
+        tagText.setTypeface(Typeface.DEFAULT_BOLD);
+        tagText.setTextAlign(Paint.Align.LEFT);
+
+        bannerBg.setStyle(Paint.Style.FILL);
+
+        bannerText.setColor(0xFF1A1200);
+        bannerText.setTypeface(Typeface.DEFAULT_BOLD);
+        bannerText.setTextAlign(Paint.Align.CENTER);
+
+        guidePaint.setStyle(Paint.Style.STROKE);
+        guidePaint.setColor(0x33FFFFFF);
+        guidePaint.setPathEffect(new DashPathEffect(new float[]{dp(10), dp(8)}, 0));
+
+        rulerPaint.setStyle(Paint.Style.STROKE);
+        rulerPaint.setColor(0x4DFFFFFF);
+        rulerPaint.setStrokeWidth(dp(1f));
+        rulerPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(6)}, 0));
+        rulerText.setColor(0xCCFFFFFF);
+        rulerText.setTypeface(Typeface.DEFAULT_BOLD);
+        rulerText.setTextAlign(Paint.Align.CENTER);
+    }
+
+    public void setAdasOn(boolean on) {
+        adasOn = on;
+        invalidate();
+    }
+
+    public void setLdwOn(boolean on) {
+        ldwOn = on;
+        invalidate();
+    }
+
+    public void setFlipped(boolean flipped) {
+        this.flipped = flipped;
+        invalidate();
+    }
+
+    public void setRulerOn(boolean on) {
+        rulerOn = on;
+        invalidate();
+    }
+
+    public void setCompact(boolean compact) {
+        this.compact = compact;
+        invalidate();
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        long now = System.currentTimeMillis();
+        LdwDetector.Result r = ldw.getResult();
+        computeVideoRect(w, h);
+
+        if (!adasOn) {
+            drawGuide(canvas, w, h);
+            return;
+        }
+
+        // --- lane overlay -------------------------------------------------
+        if (ldwOn && r.laneFound) {
+            float bottomY = vidOY + vidH * 0.985f;
+            // Top of the lane lines follows the auto-calibrated horizon row.
+            float topY = Math.max(vidOY + vidH * 0.20f, Math.min(vidOY + vidH * 0.62f,
+                    vidOY + (r.horizonY / (float) LdwDetector.GH) * vidH));
+            float lB = mapNormX(r.leftBottomX / (float) LdwDetector.GW);
+            float rB = mapNormX(r.rightBottomX / (float) LdwDetector.GW);
+            float lT = mapNormX(r.leftTopX / (float) LdwDetector.GW);
+            float rT = mapNormX(r.rightTopX / (float) LdwDetector.GW);
+
+            boolean warn = r.warning || now < ldwHoldUntil;
+            int laneColor = warn ? COLOR_LANE_WARN : COLOR_LANE;
+
+            // subtle fill between the lines
+            lanePath.reset();
+            lanePath.moveTo(lB, bottomY);
+            lanePath.lineTo(lT, topY);
+            lanePath.lineTo(rT, topY);
+            lanePath.lineTo(rB, bottomY);
+            lanePath.close();
+            laneFill.setColor(warn ? 0x1AFFB020 : 0x1466E3A4);
+            canvas.drawPath(lanePath, laneFill);
+
+            laneGlow.setColor(warn ? 0x44FFB020 : 0x3366E3A4);
+            laneGlow.setStrokeWidth(dp(12));
+            lanePaint.setColor(laneColor);
+            lanePaint.setStrokeWidth(dp(3.5f));
+            canvas.drawLine(lB, bottomY, lT, topY, laneGlow);
+            canvas.drawLine(rB, bottomY, rT, topY, laneGlow);
+            canvas.drawLine(lB, bottomY, lT, topY, lanePaint);
+            canvas.drawLine(rB, bottomY, rT, topY, lanePaint);
+
+            // lane center tick at the bottom
+            float cx = (lB + rB) / 2f;
+            lanePaint.setStrokeWidth(dp(2));
+            canvas.drawLine(cx - dp(10), bottomY - dp(6), cx + dp(10), bottomY - dp(6), lanePaint);
+        } else {
+            drawGuide(canvas, w, h);
+        }
+
+        if (rulerOn) drawRuler(canvas, w, h, r);
+
+        // --- vehicle / object boxes ---------------------------------------
+        java.util.List<VehicleDetector.Detection> dets = vd.detections;
+        if (vd.rearCollisionWarning) {
+            rearHoldUntil = now + 1200;
+            rearTtc = vd.rearTtcSec;
+            rearDist = vd.rearDistanceM;
+        }
+        if (vd.overtakeWarning) {
+            overtakeHoldUntil = now + 1200;
+            overtakeSide = vd.overtakeSide;
+            overtakeTtc = vd.overtakeTtcSec;
+        }
+        if (vd.cutInWarning) {
+            cutInHoldUntil = now + 1200;
+            cutInSide = vd.cutInSide;
+            cutInTtc = vd.cutInTtcSec;
+        }
+        boolean rearActive = vd.rearCollisionWarning || now < rearHoldUntil;
+        boolean overtakeActive = vd.overtakeWarning || now < overtakeHoldUntil;
+        boolean cutInActive = vd.cutInWarning || now < cutInHoldUntil;
+        if (r.warning) {
+            ldwHoldUntil = now + 1200;
+            ldwSide = r.warningSide;
+        }
+
+        if (dets != null) {
+            for (VehicleDetector.Detection d : dets) {
+                if (d == null) continue;
+                float l = mapNormX(d.left), t = mapNormY(d.top);
+                float rr = mapNormX(d.right), b = mapNormY(d.bottom);
+                if (l > rr) { float tmpX = l; l = rr; rr = tmpX; }
+                if (rr - l < dp(4) || b - t < dp(4)) continue;
+                boolean highlight = d.rearRisk || d.cutIn || d.overtaking;
+                int color = d.rearRisk ? COLOR_BOX_REAR
+                        : d.cutIn ? COLOR_BOX_CUTIN
+                        : d.overtaking ? COLOR_BOX_OVERTAKE
+                        : d.vehicle ? COLOR_BOX : COLOR_PERSON;
+                boxPaint.setColor(color);
+                boxPaint.setStrokeWidth(highlight ? dp(3.5f) : dp(2.2f));
+                boxFill.setColor(d.rearRisk ? 0x26FF4D4F
+                        : d.cutIn ? 0x22FF8A3D
+                        : d.overtaking ? 0x26FFB020
+                        : d.vehicle ? 0x1A4CC9FF : 0x1AFFC857);
+                tmpRect.set(l, t, rr, b);
+                float rad = dp(8);
+                canvas.drawRoundRect(tmpRect, rad, rad, boxFill);
+                canvas.drawRoundRect(tmpRect, rad, rad, boxPaint);
+
+                // label tag
+                String text = d.label + " " + String.format(java.util.Locale.US, "%.2f", d.score);
+                if (d.cutIn && d.cutInTtc > 0) {
+                    text += " · cut-in " + String.format(java.util.Locale.US, "%.1fs", d.cutInTtc);
+                } else if (highlight && d.ttc > 0) {
+                    text += " · " + String.format(java.util.Locale.US, "%.1fs", d.ttc);
+                }
+                if (highlight && d.vehicle && d.distanceM > 0 && d.distanceM < 120f) {
+                    text += " · " + Math.round(d.distanceM) + "m";
+                }
+                if (highlight) {
+                    text += " · " + Math.round(d.risk * 100) + "%";
+                }
+                tagText.setTextSize(dp(11));
+                float tw = tagText.measureText(text) + dp(12);
+                float th = dp(19);
+                float tagX = Math.max(dp(2), l);
+                // Keep the tag inside the screen and clear of the top bar:
+                // if there is no room above the box, draw it inside the box.
+                if (tagX + tw > w - dp(2)) tagX = Math.max(dp(2), w - tw - dp(2));
+                float tagY = t - th - dp(2);
+                if (tagY < h * 0.085f) tagY = t + dp(2);
+                if (compact) {
+                    // Narrow pane: top area is crowded by the brand card;
+                    // put the tag inside the bottom of the box instead.
+                    float insideBottom = b - th - dp(4);
+                    if (insideBottom > t + dp(2)) tagY = insideBottom;
+                }
+                tagPaint.setColor(color);
+                tmpRect.set(tagX, tagY, tagX + tw, tagY + th);
+                canvas.drawRoundRect(tmpRect, dp(5), dp(5), tagPaint);
+                canvas.drawText(text, tagX + dp(6), tagY + th - dp(6), tagText);
+            }
+        }
+
+        // --- warning banners (priority: rear collision > cut-in > overtake > lane)
+        if (rearActive) {
+            String text = "REAR COLLISION";
+            if (rearTtc > 0) text += String.format(java.util.Locale.US, "  %.1fs", rearTtc);
+            if (rearDist > 0) text += String.format(java.util.Locale.US, "  %.0fm", rearDist);
+            drawBanner(canvas, w, h, "\u26A0 " + text, COLOR_BANNER_DANGER, 0xFF2A0000);
+        } else if (cutInActive) {
+            String text = cutInSide < 0 ? "\u25C0 CUT-IN LEFT" : "CUT-IN RIGHT \u25B6";
+            if (cutInTtc > 0) text += String.format(java.util.Locale.US, "  %.1fs", cutInTtc);
+            drawBanner(canvas, w, h, text, COLOR_BOX_CUTIN, 0xFF1A0D00);
+        } else if (overtakeActive) {
+            String text = overtakeSide < 0 ? "\u25C0 OVERTAKING LEFT" : "OVERTAKING RIGHT \u25B6";
+            if (overtakeTtc > 0) text += String.format(java.util.Locale.US, "  %.1fs", overtakeTtc);
+            drawBanner(canvas, w, h, text, COLOR_BANNER, 0xFF1A1200);
+        } else if (ldwOn && now < ldwHoldUntil) {
+            String text = ldwSide < 0 ? "\u25C0 LANE DEPARTURE" : "LANE DEPARTURE \u25B6";
+            drawBanner(canvas, w, h, text, COLOR_BANNER, 0xFF1A1200);
+        }
+    }
+
+
+    /**
+     * Calibration ruler in RAW detector coordinates (GW=320/GH=180 labelled):
+     * vertical grid every 40px, horizon line, image centre, learned+manual
+     * bias line, and expected lane-width bar. Positions follow the display
+     * flip; numbers always show raw detector values for manual tuning.
+     */
+    private void drawRuler(Canvas canvas, int w, int h, LdwDetector.Result r) {
+        float sx = vidW / (float) LdwDetector.GW;
+        float sy = vidH / (float) LdwDetector.GH;
+        rulerText.setTextSize(dp(9));
+        rulerPaint.setColor(0x4DFFFFFF);
+        rulerPaint.setStrokeWidth(dp(1f));
+        rulerPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(6)}, 0));
+        for (int gx = 0; gx <= LdwDetector.GW; gx += 40) {
+            float x = mapNormX(gx / (float) LdwDetector.GW);
+            canvas.drawLine(x, vidOY, x, vidOY + vidH, rulerPaint);
+            canvas.drawText(String.valueOf(gx), x, vidOY + r.horizonY * sy + dp(14), rulerText);
+        }
+        float hzY = vidOY + r.horizonY * sy;
+        rulerPaint.setColor(0xFFFFB020);
+        rulerPaint.setPathEffect(null);
+        canvas.drawLine(vidOX, hzY, vidOX + vidW, hzY, rulerPaint);
+        rulerPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(6)}, 0));
+        float cx = mapNormX(160f / (float) LdwDetector.GW);
+        rulerPaint.setColor(0x99FFFFFF);
+        canvas.drawLine(cx, vidOY, cx, vidOY + vidH, rulerPaint);
+        float biasVal = r.centerBias + r.manualBiasAdj;
+        float bx = mapNormX((160f + biasVal) / (float) LdwDetector.GW);
+        rulerPaint.setColor(0xFF66E3A4);
+        canvas.drawLine(bx, vidOY, bx, vidOY + vidH, rulerPaint);
+        float halfW = Math.max(10f, (r.refLaneWidthPx + r.manualWidthAdj) / 2f);
+        float x1 = mapNormX((160f + biasVal - halfW) / (float) LdwDetector.GW);
+        float x2 = mapNormX((160f + biasVal + halfW) / (float) LdwDetector.GW);
+        float barY = vidOY + vidH - dp(48);
+        rulerPaint.setColor(0xFFFFB020);
+        rulerPaint.setPathEffect(null);
+        rulerPaint.setStrokeWidth(dp(3));
+        canvas.drawLine(Math.min(x1, x2), barY, Math.max(x1, x2), barY, rulerPaint);
+        rulerPaint.setStrokeWidth(dp(1f));
+        rulerPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(6)}, 0));
+        rulerText.setTextSize(dp(11));
+        rulerText.setColor(0xFFFFB020);
+        String hzText = "HZ " + Math.round(r.horizonY);
+        float hzW = rulerText.measureText(hzText) + dp(10);
+        float hzTop = Math.max(dp(2), hzY - dp(17));
+        tagPaint.setColor(0xCC0A0E14);
+        tmpRect.set(dp(6), hzTop, dp(6) + hzW, hzTop + dp(20));
+        canvas.drawRoundRect(tmpRect, dp(4), dp(4), tagPaint);
+        canvas.drawText(hzText, dp(6) + hzW / 2f, hzTop + dp(15), rulerText);
+        rulerText.setColor(0xFF66E3A4);
+        canvas.drawText("BIAS " + String.format(java.util.Locale.US, "%+.0f", biasVal),
+                bx, barY - dp(26), rulerText);
+        rulerText.setColor(0xFFFFB020);
+        canvas.drawText("W " + Math.round(r.refLaneWidthPx + r.manualWidthAdj),
+                (x1 + x2) / 2f, barY + dp(18), rulerText);
+        rulerText.setColor(0xCCFFFFFF);
+    }
+
+    // Letterboxed video rect (matches FlippedYuvView fit viewport): in
+    // narrow split panes the 16:9 video is letterboxed with black bars and
+    // all overlay coordinates map into this rect, staying aligned.
+    private float vidOX, vidOY, vidW, vidH;
+    private void computeVideoRect(int w, int h) {
+        float sc = Math.min(w / 1280f, h / 720f);
+        vidW = 1280f * sc; vidH = 720f * sc;
+        vidOX = (w - vidW) / 2f; vidOY = (h - vidH) / 2f;
+    }
+    private float mapNormX(float normX) {
+        float px = vidOX + normX * vidW;
+        return flipped ? getWidth() - px : px;
+    }
+    private float mapNormY(float normY) {
+        return vidOY + normY * vidH;
+    }
+
+    private void drawGuide(Canvas canvas, int w, int h) {
+        float bottomY = vidOY + vidH * 0.84f;
+        float topY = vidOY + vidH * 0.44f;
+        float halfBottom = vidW * 0.155f;
+        float halfTop = vidW * 0.045f;
+        float centerX = vidOX + vidW / 2f;
+        guidePaint.setStrokeWidth(dp(1.5f));
+        lanePath.reset();
+        lanePath.moveTo(centerX - halfBottom, bottomY);
+        lanePath.lineTo(centerX - halfTop, topY);
+        lanePath.lineTo(centerX + halfTop, topY);
+        lanePath.lineTo(centerX + halfBottom, bottomY);
+        canvas.drawPath(lanePath, guidePaint);
+    }
+
+    private void drawBanner(Canvas canvas, int w, int h, String text, int bgColor, int textColor) {
+        bannerText.setTextSize(h * 0.048f);
+        float tw = bannerText.measureText(text);
+        float maxTw = w - dp(32);
+        if (tw > maxTw && tw > 0) {
+            bannerText.setTextSize(bannerText.getTextSize() * maxTw / tw);
+            tw = bannerText.measureText(text);
+        }
+        float padX = dp(20);
+        float padY = dp(11);
+        float left = (w - tw) / 2f - padX;
+        float right = (w + tw) / 2f + padX;
+        float top = h * 0.12f;
+        float bottom = top + bannerText.getTextSize() + padY * 2;
+        bannerBg.setColor(bgColor);
+        tmpRect.set(left, top, right, bottom);
+        canvas.drawRoundRect(tmpRect, dp(14), dp(14), bannerBg);
+        bannerText.setColor(textColor);
+        canvas.drawText(text, w / 2f, bottom - padY - dp(2), bannerText);
+    }
+}

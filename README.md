@@ -1,0 +1,98 @@
+# FVision Rear ADAS (`com.fvision.adas`)
+
+From-scratch, on-device ADAS for a car headunit's **rear camera** — built for the
+FVision/illus-style Unisoc ums512 headunit (Android 10, 1280×720, ARMv7) with a USB
+UVC rear camera module (`1902:3241`). It installs **side-by-side with the original
+DVR app**, which keeps handling recording; this app adds ADAS on top of the same
+video stream. No TF card, dongle license, or network needed at runtime.
+
+## Features
+
+- **Rear collision warning** — ego-lane follower closing from behind (image TTC
+  fused with GPS speed + estimated gap distance in metres).
+- **Overtaking warning** — adjacent-lane vehicles approaching fast or alongside
+  (blind-spot), side-aware for the raw rear view (screen-left = vehicle-right).
+- **Cut-in prediction** — lateral-velocity based merge prediction.
+- **Lane departure warning** — from-scratch detector (Sobel bands, robust line
+  fit, horizon prior) with **auto-calibration** (horizon row, lane width, camera
+  mounting bias learned online) plus a **manual calibration panel** with ruler
+  guide (Horizon / Center shift / Width adj / Edge thresh.).
+- **Online-learning LaneAi** — a tiny pure-Java neural net (8→8→1) that
+  self-trains on lane-edge candidates every frame and persists across drives.
+- **Object detection** — bundled quantized COCO SSD MobileNetV1 (TFLite 2.14,
+  XNNPACK requested) with a multi-object tracker: locked tracks coast on
+  predicted boxes between scans, scan rate adapts (200ms acquiring / 450ms
+  locked). Only vehicles and moving objects are tracked/shown.
+- **Mirrored (flipped) rear view** — custom GL renderer mirrors the video
+  (GPU shader flip) so screen-left matches vehicle-left; boxes/lane/ruler map
+  into the same letterboxed video rect in split-screen.
+- **Clean driving UI** — fullscreen video + overlays only; all controls hide
+  under a single **Settings** button. Responsive compact layout for
+  side-by-side use with the navigation app.
+- **Visual alerts only (finalized):** banner + chip + box highlighting.
+  Sound was removed after extensive testing showed this ROM pauses FM radio
+  for any external playback regardless of stream/focus.
+
+## Architecture
+
+| File | Role |
+|---|---|
+| `src/com/fvision/localrec/MainActivity.java` | Camera pipeline, HUD, settings, GPS, alerting |
+| `…/VehicleDetector.java` | TFLite SSD + multi-object tracker, rear/overtake/cut-in/risk logic |
+| `…/LdwDetector.java` | Lane fit, auto-calibration, manual params, diagnostics |
+| `…/LaneAi.java` | Online-learning lane-edge classifier |
+| `…/OverlayView.java` | HUD canvas: lane, boxes, ruler, banners |
+| `…/FlippedYuvView.java` | GL renderer for the mirrored preview |
+| `…/FrameFormats.java` | Frame format autodetect (YUV420 identified YV12), fast sampling |
+| `src/com/huiying/cameramjpeg/UvcCamera.java` | Camera/native bridge (from original app) |
+| `build.sh` | Manual build (aapt2/javac/d8), auto version stamping + APK archive |
+
+## Build
+
+Prerequisites: JDK (`javac`, `keytool`, `jarsigner`), Android SDK build-tools
+(`aapt2`, `d8`), Python 3. The Android API-29 `android.jar` is vendored at
+`sdk/android-10/android.jar`; TFLite 2.14 jars are in `libs-tflite/`
+(`aar/classes.jar`, `api/classes.jar`).
+
+```sh
+sh build.sh
+# -> build/fvision-adas.apk (signed with local debug key, auto-generated if missing)
+# -> releases/fvision-adas-v<version>.apk (archived every successful build)
+```
+
+**Versioning:** `VERSION` holds the next build's `versionCode`; `build.sh`
+stamps `0.<code>-adas` into the manifest, archives the signed APK to
+`releases/`, and bumps the version — so every fix/improvement gets a new
+number and any earlier build can be restored with
+`adb install -d -r releases/<file>.apk`.
+
+## Install
+
+```sh
+adb connect <headunit-ip>:5555
+adb install -r build/fvision-adas.apk
+adb shell pm grant com.fvision.adas android.permission.WRITE_EXTERNAL_STORAGE \
+    android.permission.READ_EXTERNAL_STORAGE android.permission.ACCESS_FINE_LOCATION
+adb shell am start -n com.fvision.adas/com.fvision.localrec.MainActivity
+```
+
+Debug telemetry: enable **Debug** in Settings (or `adb logcat -s LocalRec`)
+for LDW fit diagnostics (`diagB/st/wFit/hzFit/cal%/aiN`), detector timing
+(`detect ms=`), and GPS/distance fields.
+
+## Status / limitations
+
+- Live-tuned on the target headunit from Dec 2026; thresholds (detection
+  score, TTC/distance gates, lane bands) are starting points for real-road
+  tuning — the Debug overlay exposes the signals needed.
+- Distance is an apparent-size estimate (~±30%); GPS provides ego-speed only
+  (the other vehicle has no GPS).
+- Requires the original FVision camera module/USB video providing
+  1280×720 YUV420 frames via `libuvccamera-lib.so` (included), plus the
+  VSFILE/HWC marker files planted by the app.
+
+## License
+
+MIT — see `LICENSE`. Camera/native binaries (`libuvccamera-lib.so`, VSFILE/HWC
+markers) originate from the original FVision app and are included for
+interoperability with the target hardware.
