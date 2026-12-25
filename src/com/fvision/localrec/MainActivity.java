@@ -261,7 +261,10 @@ public class MainActivity extends Activity {
                         + " aiLoss=" + String.format(java.util.Locale.US, "%.3f", r.aiLoss)
                         + " diagB=" + r.diagBands + " st=" + r.diagStage
                         + " wFit=" + String.format(java.util.Locale.US, "%.0f", r.diagWidth)
-                        + " hzFit=" + String.format(java.util.Locale.US, "%.0f", r.diagHz));
+                        + " hzFit=" + String.format(java.util.Locale.US, "%.0f", r.diagHz)
+                        + " coast=" + r.laneCoasted + " geo=" + r.geometryValid
+                        + " latC=" + String.format(java.util.Locale.US, "%.2f", r.laneConfidence)
+                        + " age=" + r.fitAgeMs);
             }
             if (statusView != null) {
                 statusView.setText(clipDebug("previewFrames=" + frames + " fps=" + fps
@@ -298,6 +301,9 @@ public class MainActivity extends Activity {
                         + " detMs=" + String.format(java.util.Locale.US, "%.0f", vehicleDetector.detectMs)
                         + " det=" + vehicleDetector.detectCount
                         + " lock=" + vehicleDetector.lockedCount
+                        + " radL=" + vehicleDetector.radarLeft.state + ":" + vehicleDetector.radarLeft.trackId
+                        + " radR=" + vehicleDetector.radarRight.state + ":" + vehicleDetector.radarRight.trackId
+                        + " latConf=" + String.format(java.util.Locale.US, "%.2f", vehicleDetector.laneConfidence)
                         + " custom=" + customEnabled + " ldw=" + ldwEnabled));
             }
             if (overlayView != null) overlayView.invalidate();
@@ -380,6 +386,22 @@ public class MainActivity extends Activity {
                 ? gpsSpeedKmh : -1f;
     }
 
+    /** Feed the latest lane geometry into object classification (radar fusion). */
+    private void pushLaneGeometryToDetector() {
+        LdwDetector.Result r = ldw.getResult();
+        vehicleDetector.laneGeometryValid = r.geometryValid;
+        vehicleDetector.laneCoasted = r.laneCoasted;
+        vehicleDetector.laneConfidence = r.laneConfidence;
+        vehicleDetector.laneFitAgeMs = r.fitAgeMs;
+        vehicleDetector.laneFitTopY = r.fitTopY;
+        if (r.laneFound || r.laneCoasted) {
+            vehicleDetector.laneLeftBottomX = r.leftBottomX;
+            vehicleDetector.laneRightBottomX = r.rightBottomX;
+            vehicleDetector.laneLeftTopX = r.leftTopX;
+            vehicleDetector.laneRightTopX = r.rightTopX;
+        }
+    }
+
     private void processPreviewFrame(byte[] frame) {
         try {
             FrameFormats.Captured c = FrameFormats.capture(frame);
@@ -398,11 +420,13 @@ public class MainActivity extends Activity {
                 if (++aiSaveTick >= 150) {
                     aiSaveTick = 0;
                     saveAiState();
+                    saveLaneCalibState();
                 }
             }
             // Time-based detection scheduling (~5 Hz) on the detect thread:
             // consistent warning latency regardless of frame rate or LDW load.
             vehicleDetector.egoSpeedKmh = effectiveSpeedKmh();
+            pushLaneGeometryToDetector();
             long nowMs = System.currentTimeMillis();
             if (vehicleDetector.ensureInit(this) && detectHandler != null
                     && nowMs - lastDetectSubmitMs >= (vehicleDetector.lockedCount > 0 ? 450 : 200)
@@ -665,6 +689,7 @@ public class MainActivity extends Activity {
             Log.w(TAG, "SetUploadAdasDataStatus failed: " + e);
         }
         loadAiState();
+        loadLaneCalibState();
         try {
             appVersionName = getPackageManager()
                     .getPackageInfo(getPackageName(), 0).versionName;
@@ -1200,8 +1225,31 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         saveAiState();
+        saveLaneCalibState();
         if (surfaceView != null) surfaceView.onPause();
         super.onPause();
+    }
+
+    /** Persist validated lane calibration geometry across restarts. */
+    private void saveLaneCalibState() {
+        try {
+            getSharedPreferences(AI_PREFS, MODE_PRIVATE).edit()
+                    .putString("lane_calib_v1", ldw.exportCalibState()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void loadLaneCalibState() {
+        try {
+            String state = getSharedPreferences(AI_PREFS, MODE_PRIVATE)
+                    .getString("lane_calib_v1", null);
+            if (state != null && !state.isEmpty()) {
+                ldw.importCalibState(state);
+                Log.i(TAG, "lane calib restored samples=" + ldw.getResult().calibSamples
+                        + " calibrated=" + ldw.getResult().calibrated);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "lane calib restore failed: " + e);
+        }
     }
 
     /** Restore the online-learned lane-edge classifier (persists across drives). */
@@ -1676,6 +1724,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(statusTick);
         ui.removeCallbacks(watchdog);
         saveAiState();
+        saveLaneCalibState();
         try { if (adasModel != null) adasModel.release(); } catch (Throwable ignored) {}
         if (adasThread != null) adasThread.quitSafely();
         if (detectThread != null) detectThread.quitSafely();

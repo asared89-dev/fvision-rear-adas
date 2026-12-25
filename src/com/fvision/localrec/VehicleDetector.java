@@ -80,6 +80,14 @@ public class VehicleDetector {
     public volatile float rearDistanceM = -1f;
     /** GPS ego speed (km/h) fed by MainActivity; -1 when unknown/stale. */
     public volatile float egoSpeedKmh = -1f;
+    // Fused lane geometry (raw detector coordinates, set by MainActivity).
+    public volatile float laneLeftBottomX = -1f, laneRightBottomX = -1f;
+    public volatile float laneLeftTopX = -1f, laneRightTopX = -1f;
+    public volatile float laneFitTopY = 88f;
+    public volatile boolean laneGeometryValid = false;
+    public volatile float laneConfidence = 0f;
+    public volatile boolean laneCoasted = false;
+    public volatile long laneFitAgeMs = 0;
     /** Number of locked vehicle tracks currently remembered. */
     public volatile int lockedCount = 0;
     /** Ego-lane vehicle is closing fast -> collision risk from behind. */
@@ -97,6 +105,23 @@ public class VehicleDetector {
     public volatile int cutInSide = 0;
     public volatile float cutInTtcSec = -1f;
     public volatile String cutInLabel = "";
+
+    /** Per-side rear-radar occupancy derived from lane-relative tracks. */
+    public static class RadarState {
+        public static final int CLEAR = 0, APPROACHING = 1, ALONGSIDE = 2, ENTERING = 3;
+        public volatile int state = CLEAR;
+        public volatile float distanceM = -1f;
+        public volatile float closingMps = 0f;
+        public volatile float lateralLanes = 0f;
+        public volatile float confidence = 0f;
+        public volatile int trackId = -1;
+        public volatile String label = "";
+        public volatile long updatedMs = 0;
+        public volatile boolean stale = false;
+    }
+    /** Vehicle-relative left/right radar (side -1 left, +1 right). */
+    public final RadarState radarLeft = new RadarState();
+    public final RadarState radarRight = new RadarState();
     /** Highest AI threat score (0..1) among current tracks. */
     public volatile float topRisk = 0f;
 
@@ -120,11 +145,30 @@ public class VehicleDetector {
         public final float cutInTtc;
         /** Estimated gap distance in meters (apparent-size estimate), or -1. */
         public final float distanceM;
+        /** Lane-relative lateral offset in lane widths, or NaN when unknown. */
+        public final float lateralLanes;
+        /** Closing speed m/s (positive = gap shrinking), or -1 when unknown. */
+        public final float closingMps;
+        /** Track age (s) / hit count for radar confidence. */
+        public final float trackAgeSec;
+        public final int hits;
+        /** True when this box is a coasted (predicted, unconfirmed) box. */
+        public final boolean coasted;
 
         Detection(String label, float score, float l, float t, float r, float b,
                   boolean vehicle, int side, float ttc, boolean rearRisk,
                   boolean overtaking, int trackId, float risk, boolean cutIn, float cutInTtc,
                   float distanceM) {
+            this(label, score, l, t, r, b, vehicle, side, ttc, rearRisk,
+                    overtaking, trackId, risk, cutIn, cutInTtc, distanceM,
+                    Float.NaN, -1f, 0f, 0, false);
+        }
+
+        Detection(String label, float score, float l, float t, float r, float b,
+                  boolean vehicle, int side, float ttc, boolean rearRisk,
+                  boolean overtaking, int trackId, float risk, boolean cutIn, float cutInTtc,
+                  float distanceM, float lateralLanes, float closingMps,
+                  float trackAgeSec, int hits, boolean coasted) {
             this.label = label; this.score = score;
             this.left = l; this.top = t; this.right = r; this.bottom = b;
             this.vehicle = vehicle; this.side = side; this.ttc = ttc;
@@ -132,6 +176,11 @@ public class VehicleDetector {
             this.trackId = trackId;
             this.risk = risk; this.cutIn = cutIn; this.cutInTtc = cutInTtc;
             this.distanceM = distanceM;
+            this.lateralLanes = lateralLanes;
+            this.closingMps = closingMps;
+            this.trackAgeSec = trackAgeSec;
+            this.hits = hits;
+            this.coasted = coasted;
         }
     }
 
@@ -160,6 +209,12 @@ public class VehicleDetector {
         float cutInTtc = -1f;
         float distanceM = -1f;
         boolean locked = false;
+        float lateralLanes = Float.NaN;
+        float closingMps = -1f;
+        long firstMs = 0;
+        float prevLatLanes = Float.NaN;
+        long prevLatMs = 0;
+        float latVelLanes = 0f;
     }
 
     private final List<Track> tracks = new ArrayList<>();
@@ -427,12 +482,16 @@ public class VehicleDetector {
         boolean[] used = new boolean[good.size()];
         List<Track> current = new ArrayList<>();
 
-        // 1) match existing tracks to detections (nearest centre, same kind)
+        // 1) match existing tracks to detections: predicted centre + IoU +
+        //    size ratio; vehicle subclass may drift (car<->truck) but the
+        //    vehicle/non-vehicle split must agree.
         for (Track t : tracks) {
-            float tcx = (t.left + t.right) / 2f;
-            float tcy = (t.top + t.bottom) / 2f;
+            float dtAge = clamp((nowMs - t.lastMs) / 1000f, 0f, 1f);
+            float pcx = (t.left + t.right) / 2f + t.dcxDt * dtAge;
+            float hPred = Math.max(0.02f, (t.bottom - t.top) + t.dhDt * dtAge);
+            float pcy = t.bottom - hPred * 0.5f;
             int best = -1;
-            float bestDist = 0.16f;
+            float bestScore = -1e9f;
             for (int i = 0; i < good.size(); i++) {
                 if (used[i]) continue;
                 Det d = good.get(i);
@@ -442,8 +501,20 @@ public class VehicleDetector {
                 if (!dv && !dl.equals(t.label)) continue;
                 float dcx = (d.left + d.right) / 2f;
                 float dcy = (d.top + d.bottom) / 2f;
-                float dist = Math.abs(dcx - tcx) + Math.abs(dcy - tcy);
-                if (dist < bestDist) { bestDist = dist; best = i; }
+                float dist = Math.abs(dcx - pcx) + Math.abs(dcy - pcy);
+                if (dist > 0.22f) continue;
+                float ix = Math.min(t.right, d.right) - Math.max(t.left, d.left);
+                float iy = Math.min(t.bottom, d.bottom) - Math.max(t.top, d.top);
+                float inter = (ix > 0 && iy > 0) ? ix * iy : 0f;
+                float union = (t.right - t.left) * (t.bottom - t.top)
+                        + (d.right - d.left) * (d.bottom - d.top) - inter;
+                float iou = union > 0 ? inter / union : 0f;
+                float th = Math.max(0.01f, t.bottom - t.top);
+                float dh = d.bottom - d.top;
+                float sizeRatio = Math.min(th, dh) / Math.max(th, dh);
+                float score = 2.0f * iou - 2.0f * dist + 0.5f * sizeRatio
+                        + 0.25f * d.score;
+                if (score > bestScore) { bestScore = score; best = i; }
             }
             if (best >= 0) {
                 used[best] = true;
@@ -465,6 +536,8 @@ public class VehicleDetector {
             t.vehicle = isVehicle(t.label);
             t.hits = 1;
             t.lastMs = nowMs;
+            t.firstMs = nowMs;
+            t.prevLatMs = nowMs;
             t.prevRawH = d.bottom - d.top;
             t.prevRawCx = (d.left + d.right) / 2f;
             t.prevRawMs = nowMs;
@@ -513,7 +586,9 @@ public class VehicleDetector {
             if (!dup) {
                 snapshot.add(new Detection(t.label, t.score, t.left, t.top, t.right, t.bottom,
                         t.vehicle, t.side, t.ttc, t.rearRisk, t.overtaking, t.id,
-                        t.risk, t.cutIn, t.cutInTtc, t.distanceM));
+                        t.risk, t.cutIn, t.cutInTtc, t.distanceM,
+                        t.lateralLanes, t.closingMps,
+                        (nowMs - Math.max(t.firstMs, 1)) / 1000f, t.hits, false));
             }
             if (!t.vehicle) continue;
 
@@ -567,11 +642,20 @@ public class VehicleDetector {
             float rNew = clamp(cxNew + w0 / 2f, 0f, 1f);
             snapshot.add(new Detection(lt.label, lt.score, lNew, bNew - hNew, rNew, bNew,
                     lt.vehicle, lt.side, lt.ttc, false, false, lt.id,
-                    lt.risk * 0.8f, false, -1f, lt.distanceM));
+                    lt.risk * 0.8f, false, -1f, lt.distanceM,
+                    lt.lateralLanes, lt.closingMps,
+                    (nowMs - Math.max(lt.firstMs, 1)) / 1000f, lt.hits, true));
         }
         lockedCount = lockedAgg;
         Collections.sort(snapshot, (a, b) -> Float.compare(b.score, a.score));
 
+        // Rear risk fires on image TTC or the GPS-gap rule alone.
+        if (!rearWarn) {
+            for (Track rt : current) {
+                if (rt.vehicle && rt.rearRisk) { rearWarn = true; rearWarnLabel = rt.label; break; }
+            }
+        }
+        updateRadar(current, tracks, nowMs);
         detections = snapshot;
         vehicleCount = vehCount;
         rearVehicleLabel = rearVeh;
@@ -588,6 +672,86 @@ public class VehicleDetector {
         cutInTtcSec = cutIn ? cutInTtc : -1f;
         cutInLabel = cutIn ? cutInLabelAgg : "";
         topRisk = topRiskAgg;
+    }
+
+    /** Lane-relative lateral position (lane widths; + = vehicle-left side)
+     *  from the object's bottom-contact centre. NaN when geometry invalid. */
+    private float lateralLanesFor(float cxNorm, float bottomNorm) {
+        if (!laneGeometryValid) return Float.NaN;
+        float yTop = Math.max(1f, laneFitTopY);
+        float yBot = (float) LdwDetector.GH - 2f;
+        float t = 0f;
+        if (yBot > yTop) t = clamp((bottomNorm * LdwDetector.GH - yTop) / (yBot - yTop), 0f, 1f);
+        float lx = laneLeftTopX + (laneLeftBottomX - laneLeftTopX) * t;
+        float rx = laneRightTopX + (laneRightBottomX - laneRightTopX) * t;
+        float width = rx - lx;
+        if (width < 40f) return Float.NaN;
+        // Raw image coordinates: +x is image-right = vehicle LEFT (raw rear).
+        float centre = (lx + rx) * 0.5f;
+        float objX = cxNorm * LdwDetector.GW;
+        return (objX - centre) / width;
+    }
+
+    private static float closingFor(float distM, float dhDt, float labelHNorm) {
+        if (distM <= 0 || dhDt <= 0 || labelHNorm <= 0) return -1f;
+        return clamp(distM * (dhDt / labelHNorm), 0f, 60f);
+    }
+
+    /** Per-side radar occupancy from current + coasted vehicle tracks. */
+    private void updateRadar(List<Track> current, List<Track> all, long nowMs) {
+        RadarState left = radarLeft, right = radarRight;
+        Track bestL = null, bestR = null;
+        float bestConfL = -1f, bestConfR = -1f;
+        java.util.HashSet<Integer> curIds = new java.util.HashSet<>();
+        for (Track ct : current) curIds.add(ct.id);
+        for (Track t : all) {
+            if (!t.vehicle) continue;
+            long ageMs = nowMs - t.lastMs;
+            boolean cur = curIds.contains(t.id);
+            if (!cur && ageMs > 2000) continue;
+            if (Float.isNaN(t.lateralLanes)) continue;
+            float conf = t.score * clamp(t.hits / 5f, 0.2f, 1f)
+                    * (cur ? 1f : 0.65f) * (laneGeometryValid ? Math.max(0.3f, laneConfidence) : 0.3f);
+            if (t.side < 0 && conf > bestConfL) { bestConfL = conf; bestL = t; }
+            if (t.side > 0 && conf > bestConfR) { bestConfR = conf; bestR = t; }
+        }
+        applyRadarSide(left, bestL, bestConfL, nowMs);
+        applyRadarSide(right, bestR, bestConfR, nowMs);
+    }
+
+    private void applyRadarSide(RadarState st, Track t, float conf, long nowMs) {
+        if (t == null) {
+            st.state = RadarState.CLEAR;
+            st.distanceM = -1f; st.closingMps = 0f; st.lateralLanes = 0f;
+            st.confidence = 0f; st.trackId = -1; st.label = ""; st.stale = false;
+            return;
+        }
+        boolean cur = (nowMs - t.lastMs) < 900;
+        st.stale = !cur;
+        if (conf < 0.18f) {
+            st.state = RadarState.CLEAR;
+            st.confidence = conf;
+            return;
+        }
+        float lat = Math.abs(t.lateralLanes);
+        int s;
+        if (t.cutIn) {
+            s = RadarState.ENTERING;
+        } else if (lat > 0.3f && lat < 0.72f) {
+            s = RadarState.ENTERING;
+        } else if ((t.distanceM > 0 && t.distanceM < 14f) || t.bottom > 0.62f || t.overtaking) {
+            s = RadarState.ALONGSIDE;
+        } else {
+            s = RadarState.APPROACHING;
+        }
+        st.state = s;
+        st.distanceM = t.distanceM;
+        st.closingMps = t.closingMps;
+        st.lateralLanes = t.lateralLanes;
+        st.confidence = conf;
+        st.trackId = t.id;
+        st.label = t.label;
+        st.updatedMs = nowMs;
     }
 
     private void updateTrack(Track t, Det d, long nowMs) {
@@ -646,6 +810,18 @@ public class VehicleDetector {
         float cx = (t.left + t.right) / 2f;
         t.ttc = (t.dhDt > 0.02f && h > 0.06f) ? h / t.dhDt : -1f;
         t.distanceM = distanceFor(t.label, h);
+        t.closingMps = (t.distanceM > 0 && h > 0) ? closingFor(t.distanceM, t.dhDt, h) : -1f;
+        float latNow = lateralLanesFor(cx, t.bottom);
+        long nowTrack = t.lastMs;
+        if (!Float.isNaN(latNow) && !Float.isNaN(t.prevLatLanes) && nowTrack > t.prevLatMs) {
+            float dtLat = (nowTrack - t.prevLatMs) / 1000f;
+            if (dtLat > 0.02f && dtLat < 2f) {
+                float inst = clamp((latNow - t.prevLatLanes) / dtLat, -3f, 3f);
+                t.latVelLanes = t.hits <= 3 ? inst : 0.55f * t.latVelLanes + 0.45f * inst;
+            }
+        }
+        if (!Float.isNaN(latNow)) { t.prevLatLanes = latNow; t.prevLatMs = nowTrack; }
+        t.lateralLanes = latNow;
         t.side = 0;
         t.rearRisk = false;
         t.overtaking = false;
@@ -666,7 +842,16 @@ public class VehicleDetector {
             return;
         }
 
-        int rawSide = cx < 0.43f ? -1 : (cx > 0.57f ? 1 : 0);
+        // Lane-relative side when fused geometry is valid; fixed image
+        // zones only as the uncalibrated fallback.
+        boolean laneFused = !Float.isNaN(t.lateralLanes) && laneConfidence > 0.25f;
+        int rawSide;
+        if (laneFused) {
+            // lateralLanes>0 = image-right = vehicle LEFT in raw rear view.
+            rawSide = t.lateralLanes > 0.5f ? 1 : (t.lateralLanes < -0.5f ? -1 : 0);
+        } else {
+            rawSide = cx < 0.43f ? -1 : (cx > 0.57f ? 1 : 0);
+        }
         int side = AdasConfig.MIRRORED ? rawSide : -rawSide;
         t.side = side;
 
@@ -690,14 +875,25 @@ public class VehicleDetector {
             t.overtaking = adjacent && (fastApproach || alongside);
         }
 
-        // Cut-in prediction: lateral motion toward the ego lane while close enough
-        // to matter. TTC_cut = lateral gap to lane centre / lateral speed.
-        float latSpeed = Math.abs(t.dcxDt);
-        boolean towardCenter = (rawSide < 0 && t.dcxDt > 0.055f)
-                || (rawSide > 0 && t.dcxDt < -0.055f);
-        float centerGap = Math.abs(0.5f - cx);
+        // Cut-in prediction. With lane fusion: lateral velocity in lane
+        // widths/s toward the ego lane (ego drift removed via lane-relative
+        // coordinates). Fallback: raw image lateral velocity.
+        float latSpeed;
+        boolean towardCenter;
+        float centerGap;
+        if (laneFused) {
+            latSpeed = Math.abs(t.latVelLanes);
+            towardCenter = (t.lateralLanes > 0.5f && t.latVelLanes < -0.06f)
+                    || (t.lateralLanes < -0.5f && t.latVelLanes > 0.06f);
+            centerGap = Math.abs(Math.abs(t.lateralLanes) - 0.5f);
+        } else {
+            latSpeed = Math.abs(t.dcxDt);
+            towardCenter = (rawSide < 0 && t.dcxDt > 0.055f)
+                    || (rawSide > 0 && t.dcxDt < -0.055f);
+            centerGap = Math.abs(0.5f - cx);
+        }
         if (rawSide != 0 && t.hits >= 4 && h > 0.12f && t.bottom > 0.42f
-                && towardCenter && centerGap < 0.33f) {
+                && towardCenter && centerGap < 0.45f && latSpeed > 0.01f) {
             float ct = centerGap / latSpeed;
             if (ct < 2.5f) {
                 t.cutIn = true;

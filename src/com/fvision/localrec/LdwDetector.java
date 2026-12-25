@@ -69,6 +69,16 @@ public class LdwDetector {
         public volatile float diagHz = -1f;
         public volatile float manualBiasAdj = 0f;
         public volatile float manualWidthAdj = 0f;
+        /** True for a short coasted-lane publication after a fresh fit fails. */
+        public volatile boolean laneCoasted = false;
+        /** Geometry usable by object fusion (fresh fit or short coast). */
+        public volatile boolean geometryValid = false;
+        /** Confidence of current/coasted geometry, 0..1. */
+        public volatile float laneConfidence = 0f;
+        /** Age of the fitted lane geometry in ms. */
+        public volatile long fitAgeMs = 0;
+        /** Row (GH scale) at which leftTop/rightTop endpoints were evaluated. */
+        public volatile float fitTopY = 88f;
     }
 
     private int priorSkip = 0;
@@ -79,6 +89,11 @@ public class LdwDetector {
     // where the geometric fit temporarily fails (curves, occlusion).
     private float lastAL = 0f, lastBL = 0f, lastAR = 0f, lastBR = 0f;
     private boolean hasLastFit = false;
+    private float lastFitWidth = 0f;
+    private float lastFitTopY = 88f;
+    private float lastFitConfidence = 0f;
+    private long lastFitMs = 0;
+    private int stableStreak = 0;
     private long lastTimeMs = 0;
     private int warnStreak = 0;
     private final Result result = new Result();
@@ -128,6 +143,8 @@ public class LdwDetector {
         refLaneWidth = 170f;
         calibConfidence = 0f;
         hasSmoothed = false;
+        hasLastFit = false;
+        stableStreak = 0;
         warnStreak = 0;
         result.calibrated = false;
         result.calibProgress = 0f;
@@ -152,6 +169,67 @@ public class LdwDetector {
         manualSens = sens;
     }
     public float aiLossValue() { return ai.loss(); }
+
+    /** Export validated calibration (params + rolling sample window). */
+    public String exportCalibState() {
+        StringBuilder sb = new StringBuilder("v1");
+        sb.append(';').append(horizonY).append(';').append(centerBias).append(';')
+          .append(refLaneWidth).append(';').append(calibConfidence).append(';')
+          .append(calibrated ? 1 : 0).append(';').append(bufCount).append(';').append(bufPos);
+        for (int i = 0; i < bufCount; i++) {
+            sb.append(';').append(hzBuf[i]).append(',').append(wBuf[i]).append(',')
+              .append(offBuf[i]).append(',').append(qBuf[i]);
+        }
+        return sb.toString();
+    }
+
+    /** Restore validated calibration exported by exportCalibState(). */
+    public void importCalibState(String state) {
+        if (state == null || state.isEmpty()) return;
+        try {
+            String[] parts = state.split(";");
+            if (parts.length < 8 || !"v1".equals(parts[0])) return;
+            float nh = Float.parseFloat(parts[1]);
+            float nb = Float.parseFloat(parts[2]);
+            float nw = Float.parseFloat(parts[3]);
+            float nc = Float.parseFloat(parts[4]);
+            boolean ncal = "1".equals(parts[5]);
+            int ncount = Integer.parseInt(parts[6]);
+            int npos = Integer.parseInt(parts[7]);
+            if (ncount < 0 || ncount > CALIB_WINDOW) return;
+            if (parts.length < 8 + ncount) return;
+            float[] nhz = new float[CALIB_WINDOW];
+            float[] nwt = new float[CALIB_WINDOW];
+            float[] nv = new float[CALIB_WINDOW];
+            float[] nq = new float[CALIB_WINDOW];
+            for (int i = 0; i < ncount; i++) {
+                String[] q = parts[8 + i].split(",");
+                if (q.length != 4) return;
+                nhz[i] = Float.parseFloat(q[0]);
+                nwt[i] = Float.parseFloat(q[1]);
+                nv[i] = Float.parseFloat(q[2]);
+                nq[i] = Float.parseFloat(q[3]);
+            }
+            horizonY = clamp(nh, 45f, 112f);
+            refLaneWidth = clamp(nw, 60f, 300f);
+            centerBias = clamp(nb, -0.35f * refLaneWidth, 0.35f * refLaneWidth);
+            calibConfidence = clamp(nc, 0f, 1f);
+            calibrated = ncal && ncount >= CALIB_MIN;
+            bufCount = ncount;
+            bufPos = Math.max(0, Math.min(CALIB_WINDOW - 1, npos));
+            System.arraycopy(nhz, 0, hzBuf, 0, CALIB_WINDOW);
+            System.arraycopy(nwt, 0, wBuf, 0, CALIB_WINDOW);
+            System.arraycopy(nv, 0, offBuf, 0, CALIB_WINDOW);
+            System.arraycopy(nq, 0, qBuf, 0, CALIB_WINDOW);
+            sinceRefine = 0;
+            result.calibrated = calibrated;
+            result.calibProgress = calibrated ? 1f : Math.min(1f, bufCount / (float) CALIB_MIN);
+            result.calibConfidence = calibConfidence;
+            result.calibSamples = bufCount;
+        } catch (Throwable ignored) {
+            // keep current calibration on malformed state
+        }
+    }
 
     /** @param lum luminance pixels at GW*GH (0-255), row-major */
     public Result process(int[] lum, long nowMs) {
@@ -205,7 +283,7 @@ public class LdwDetector {
         result.aiSamples = ai.samples();
         result.aiLoss = ai.loss();
 
-        if (cnt == 0) { noLane(); return result; }
+        if (cnt == 0) { noLane(nowMs); return result; }
         double mean = sum / cnt;
         double var = 0;
         for (int y = ROI_TOP + 1; y < GH - 1; y += 3) {
@@ -260,6 +338,9 @@ public class LdwDetector {
             // Best pair by combined strength + midpoint consistency with the
             // expected lane centre (rejects off-centre vehicle-edge pairs).
             float expectedC = 160f + (calibrated ? centerBias : 0f) + manualBiasAdj;
+            if (!calibrated && hasLastFit) {
+                expectedC = 0.5f * ((lastAL * yC + lastBL) + (lastAR * yC + lastBR));
+            }
             int best1 = -1, best2 = -1;
             float bestPairScore = -1e9f;
             for (int i = 0; i < nCand; i++) {
@@ -333,9 +414,19 @@ public class LdwDetector {
                     float contrast = (float) Math.max(0f, Math.min(1f, (thr / (mean + 1.0) - 1f) / 2.2f));
                     lastAL = aL; lastBL = bL; lastAR = aR; lastBR = bR; hasLastFit = true;
                     boolean speedOk = egoSpeedKmh > 8f; // unknown(parked/no-fix) must not collect
+                    // Stable-road gate: only learn calibration from sustained,
+                    // low-trend fits so a lane change in progress cannot drag
+                    // centerBias onto the new lane.
+                    float candOff = rawOff - (centerBias + manualBiasAdj);
+                    long candDt = lastTimeMs == 0 ? 100 : Math.max(1, nowMs - lastTimeMs);
+                    float candTrend = hasSmoothed
+                            ? (candOff - smoothedOffset) * 1000f / candDt : 0f;
+                    boolean stableNow = support >= 0.75f && Math.abs(candTrend) <= 18f;
+                    stableStreak = stableNow ? stableStreak + 1 : 0;
+                    boolean collectOk = horizonOk && speedOk && stableStreak >= 8;
                     float aiProb = trainAi(lum, aL, bL, aR, bR, speedOk);
 
-                    if (horizonOk && speedOk) {
+                    if (collectOk) {
                         float hzSample = prior > 0 ? (0.85f * hz + 0.15f * prior) : hz;
                         float quality = clamp(0.45f * support + 0.35f * contrast + 0.20f * aiProb, 0f, 1f);
                         result.sceneQuality = quality;
@@ -391,24 +482,68 @@ public class LdwDetector {
                     result.refLaneWidthPx = refLaneWidth;
                     result.aiSamples = ai.samples();
                     result.aiLoss = ai.loss();
+                    float fitConf = clamp(0.20f + 0.35f * support + 0.20f * contrast
+                            + 0.20f * aiProb + (calibrated ? 0.05f : 0f), 0f, 1f);
+                    lastFitWidth = width;
+                    lastFitTopY = topY;
+                    lastFitConfidence = fitConf;
+                    lastFitMs = nowMs;
+                    result.laneCoasted = false;
+                    result.geometryValid = true;
+                    result.laneConfidence = fitConf;
+                    result.fitAgeMs = 0;
+                    result.fitTopY = topY;
                     return result;
                 }
             }
         }
         // Keep learning from calibrated expectations even when this frame's
         // geometric fit failed, so the classifier never goes stale.
-        if (calibrated && hasLastFit) trainAiFromPredicted(lum, thr);
-        noLane();
+        if (calibrated && hasLastFit && egoSpeedKmh > 8f) trainAiFromPredicted(lum, thr);
+        if (!noLane(nowMs)) {
+            // short-lived coasted geometry published by noLane()
+        }
         return result;
     }
 
-    private void noLane() {
+    /** Publishes a short-lived coasted lane (<=700ms) after a fresh fit.
+     *  Returns true when coasted geometry was published. */
+    private boolean publishCoastedLane(long nowMs) {
+        if (!calibrated || !hasLastFit) return false;
+        long age = nowMs - lastFitMs;
+        if (age < 0 || age > 700) return false;
+        result.laneFound = false;
+        result.warning = false;
+        result.warningSide = 0;
+        result.laneCoasted = true;
+        result.geometryValid = true;
+        result.laneConfidence = lastFitConfidence * (1f - 0.5f * (age / 700f));
+        result.fitAgeMs = age;
+        result.fitTopY = lastFitTopY;
+        result.offsetPx = smoothedOffset;
+        result.laneWidthPx = lastFitWidth;
+        result.trendPxPerSec = 0f;
+        result.leftBottomX = lastAL * (GH - 2) + lastBL;
+        result.rightBottomX = lastAR * (GH - 2) + lastBR;
+        result.leftTopX = lastAL * lastFitTopY + lastBL;
+        result.rightTopX = lastAR * lastFitTopY + lastBR;
+        result.diagStage = 4;
+        warnStreak = 0;
+        return true;
+    }
+
+    private boolean noLane(long nowMs) {
+        if (publishCoastedLane(nowMs)) return true;
         result.laneFound = false;
         result.warning = false;
         result.warningSide = 0;
         result.trendPxPerSec = 0f;
         result.offsetPx = 0f;
         result.laneWidthPx = 0f;
+        result.laneCoasted = false;
+        result.geometryValid = false;
+        result.laneConfidence = 0f;
+        result.fitAgeMs = 0;
         result.calibrated = calibrated;
         result.horizonY = horizonY + manualHorizonAdj;
         result.manualBiasAdj = manualBiasAdj; result.manualWidthAdj = manualWidthAdj;
@@ -418,6 +553,8 @@ public class LdwDetector {
         result.aiLoss = ai.loss();
         warnStreak = 0;
         hasSmoothed = false;
+        stableStreak = 0;
+        return false;
     }
 
     // ---- candidate extraction + AI features -------------------------------
@@ -554,7 +691,8 @@ public class LdwDetector {
                 }
             }
             if (negX >= 0) {
-                ai.train(laneFeatures(lum, negX, yC, 0.25f), 0f);
+                ai.train(laneFeatures(lum, negX, yC,
+                        negScore / (2f * BAND_HALF + 1f)), 0f);
             }
         }
     }
