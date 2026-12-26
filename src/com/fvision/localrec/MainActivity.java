@@ -302,7 +302,9 @@ public class MainActivity extends Activity {
                         + " det=" + vehicleDetector.detectCount
                         + " lock=" + vehicleDetector.lockedCount
                         + " radL=" + vehicleDetector.radarLeft.state + ":" + vehicleDetector.radarLeft.trackId
+                        + "@" + String.format(java.util.Locale.US, "%.0f", vehicleDetector.radarLeft.distanceM)
                         + " radR=" + vehicleDetector.radarRight.state + ":" + vehicleDetector.radarRight.trackId
+                        + "@" + String.format(java.util.Locale.US, "%.0f", vehicleDetector.radarRight.distanceM)
                         + " latConf=" + String.format(java.util.Locale.US, "%.2f", vehicleDetector.laneConfidence)
                         + " custom=" + customEnabled + " ldw=" + ldwEnabled));
             }
@@ -428,8 +430,13 @@ public class MainActivity extends Activity {
             vehicleDetector.egoSpeedKmh = effectiveSpeedKmh();
             pushLaneGeometryToDetector();
             long nowMs = System.currentTimeMillis();
+            // Blind-spot priority: scan at full rate while a nearby/closing
+            // threat or occupied rear-left/right side is present; slightly
+            // slower when only distant locked objects are coasting.
+            long scanGapMs = vehicleDetector.hasUrgentTraffic() ? 200
+                    : (vehicleDetector.lockedCount > 0 ? 350 : 200);
             if (vehicleDetector.ensureInit(this) && detectHandler != null
-                    && nowMs - lastDetectSubmitMs >= (vehicleDetector.lockedCount > 0 ? 450 : 200)
+                    && nowMs - lastDetectSubmitMs >= scanGapMs
                     && detectBusy.compareAndSet(false, true)) {
                 lastDetectSubmitMs = nowMs;
                 final FrameFormats.Captured dc = c;

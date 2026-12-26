@@ -12,6 +12,16 @@ video stream. No TF card, dongle license, or network needed at runtime.
   fused with GPS speed + estimated gap distance in metres).
 - **Overtaking warning** — adjacent-lane vehicles approaching fast or alongside
   (blind-spot), side-aware for the raw rear view (screen-left = vehicle-right).
+- **Blind-spot priority tracking** — closest vehicles around the car win:
+  same-lane behind (closing-in boosted first), then rear left/right blind-spot
+  lanes, then remaining nearby objects. Range limits: ego lane behind 45 m,
+  rear-adjacent lanes 35 m, moving non-vehicles 25 m; beyond range the lock is
+  removed and the track dropped. Track slots and the HUD snapshot (max 8 boxes)
+  keep the nearest objects, and a closer new vehicle evicts the farthest track.
+- **Per-side rear radar** — `radarLeft` / `radarRight` report
+  `CLEAR / APPROACHING / ALONGSIDE / ENTERING` from lane-relative positions,
+  with distance, closing speed, confidence and stale flag; the closest vehicle
+  on each side is reported and coasted tracks remain visible briefly.
 - **Cut-in prediction** — lateral-velocity based merge prediction.
 - **Lane departure warning** — from-scratch detector (Sobel bands, robust line
   fit, horizon prior) with **auto-calibration** (horizon row, lane width, camera
@@ -21,8 +31,10 @@ video stream. No TF card, dongle license, or network needed at runtime.
   self-trains on lane-edge candidates every frame and persists across drives.
 - **Object detection** — bundled quantized COCO SSD MobileNetV1 (TFLite 2.14,
   XNNPACK requested) with a multi-object tracker: locked tracks coast on
-  predicted boxes between scans, scan rate adapts (200ms acquiring / 450ms
-  locked). Only vehicles and moving objects are tracked/shown.
+  predicted boxes between scans, and scan rate adapts (200 ms full rate while
+  acquiring or while blind-spot/closing traffic is present, 350 ms when only
+  locked tracks are coasting). Only vehicles and moving objects are
+  tracked/shown; far boxes beyond the priority ranges are never tracked.
 - **Mirrored (flipped) rear view** — custom GL renderer mirrors the video
   (GPU shader flip) so screen-left matches vehicle-left; boxes/lane/ruler map
   into the same letterboxed video rect in split-screen.

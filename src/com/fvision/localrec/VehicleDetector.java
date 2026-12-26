@@ -33,9 +33,16 @@ public class VehicleDetector {
     private static final String TAG = "LocalRec";
     private static final float SCORE_MIN = 0.45f;
     private static final int MAX_TRACKS = 12;
+    private static final int MAX_SNAPSHOT = 8;
     private static final long TRACK_TTL_MS = 1500;
     /** Locked (confirmed) tracks are remembered longer through missed scans. */
     private static final long LOCKED_TTL_MS = 3500;
+    /** Blind-spot / rear-radar priority range. Vehicles beyond this are not
+     *  retained or locked; the closest same-lane and adjacent-lane objects
+     *  are prioritized for both tracking resources and HUD display. */
+    private static final float PRIORITY_RANGE_M = 45f;
+    private static final float CLOSE_RANGE_M = 25f;
+    private static final float ADJACENT_RANGE_M = 35f;
 
     private Interpreter interp;
     private List<String> labels = new ArrayList<>();
@@ -455,10 +462,97 @@ public class VehicleDetector {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    // ---- blind-spot range + priority -------------------------------------
+
+    /** Max retained/locked range (m) by role: ego lane behind gets the full
+     *  priority range, rear-left/right lanes a shorter blind-spot range,
+     *  moving non-vehicles only close to the car. */
+    private static float rangeLimitFor(Track t) {
+        if (!t.vehicle) return CLOSE_RANGE_M;
+        if (t.side != 0) return ADJACENT_RANGE_M;
+        return PRIORITY_RANGE_M;
+    }
+
+    private static boolean outOfRange(Track t) {
+        return t.distanceM > 0 && t.distanceM > rangeLimitFor(t);
+    }
+
+    private static boolean inRangeForNew(String label, float distanceM) {
+        float limit = isVehicle(label) ? PRIORITY_RANGE_M : CLOSE_RANGE_M;
+        return distanceM > 0 && distanceM <= limit;
+    }
+
+    /** Blind-spot priority (lower = more important): closest around the car
+     *  wins, with ego-lane traffic behind first, then rear left/right. A
+     *  same-lane vehicle closing in is boosted to the top. */
+    private static float priorityKey(Track t) {
+        int tier = !t.vehicle ? 2 : (t.side == 0 ? 0 : 1);
+        float d = t.distanceM > 0 ? t.distanceM : 60f;
+        float key = tier * 100f + d;
+        if (t.vehicle) {
+            if (t.side == 0 && (t.rearRisk || t.closingMps > 0.3f || t.dhDt > 0.02f)) key -= 12f;
+            if (t.rearRisk || t.cutIn || t.overtaking) key -= 6f;
+            if (d <= CLOSE_RANGE_M) key -= 4f;
+        }
+        return key;
+    }
+
+    private static float priorityKey(Detection d) {
+        int tier = !d.vehicle ? 2 : (d.side == 0 ? 0 : 1);
+        float dist = d.distanceM > 0 ? d.distanceM : 60f;
+        float key = tier * 100f + dist;
+        if (d.vehicle) {
+            if (d.side == 0 && (d.rearRisk || d.closingMps > 0.3f)) key -= 12f;
+            if (d.rearRisk || d.cutIn || d.overtaking) key -= 6f;
+            if (dist <= CLOSE_RANGE_M) key -= 4f;
+            if (d.coasted) key += 3f;
+        }
+        return key;
+    }
+
+    /** Priority key for a not-yet-tracked detection (slot allocation). */
+    private float detPriorityKey(Det d) {
+        String dl = labelFor((int) d.cls);
+        boolean veh = isVehicle(dl);
+        float dist = distanceFor(dl, d.bottom - d.top);
+        if (dist <= 0) dist = 60f;
+        int tier = 2;
+        if (veh) {
+            float cx = (d.left + d.right) / 2f;
+            int rawSide;
+            if (laneGeometryValid && laneConfidence > 0.25f) {
+                float lat = lateralLanesFor(cx, d.bottom);
+                if (!Float.isNaN(lat)) rawSide = lat > 0.5f ? 1 : (lat < -0.5f ? -1 : 0);
+                else rawSide = cx < 0.43f ? -1 : (cx > 0.57f ? 1 : 0);
+            } else {
+                rawSide = cx < 0.43f ? -1 : (cx > 0.57f ? 1 : 0);
+            }
+            int side = AdasConfig.MIRRORED ? rawSide : -rawSide;
+            tier = side == 0 ? 0 : 1;
+        }
+        return tier * 100f + dist;
+    }
+
+    /** True when blind-spot priority traffic is present: a warned/closing
+     *  vehicle or an occupied rear-left/right radar side. MainActivity keeps
+     *  the detector at full scan rate while this is true. */
+    public boolean hasUrgentTraffic() {
+        if (rearCollisionWarning || overtakeWarning || cutInWarning) return true;
+        if (radarLeft.state != RadarState.CLEAR || radarRight.state != RadarState.CLEAR) return true;
+        List<Detection> d = detections;
+        if (d != null) {
+            for (Detection x : d) {
+                if (x.vehicle && x.distanceM > 0 && x.distanceM <= CLOSE_RANGE_M) return true;
+            }
+        }
+        return false;
+    }
+
     // ---- multi-object tracker --------------------------------------------
 
     private void updateTracks(List<Det> dets, long nowMs) {
-        // filter detections by confidence
+        // filter detections by confidence + class and drop objects already
+        // beyond the blind-spot priority range (tiny boxes far down the road)
         List<Det> good = new ArrayList<>();
         String bestL = "none";
         float bestS = 0f;
@@ -466,21 +560,34 @@ public class VehicleDetector {
             if (d.score < SCORE_MIN) continue;
             String dl = labelFor((int) d.cls);
             if (!isTrackable(dl)) continue; // vehicles + moving-capable classes only
-            good.add(d);
-            if (d.score > bestS) { bestS = d.score; bestL = labelFor((int) d.cls); }
+            good.add(d); // kept so far objects can still update/release existing tracks
+            float dEst = distanceFor(dl, d.bottom - d.top);
+            if (inRangeForNew(dl, dEst) && d.score > bestS) { bestS = d.score; bestL = dl; }
         }
         topLabel = bestL;
         topScore = bestS;
 
-        // prune stale tracks (locked tracks are remembered longer)
+        // Closest / highest-priority detections first: with fixed track slots
+        // and a capped snapshot, the nearest objects around the car (same lane
+        // behind, then rear left/right) win.
+        Collections.sort(good, (a, b) -> Float.compare(detPriorityKey(a), detPriorityKey(b)));
+
+        // prune stale tracks (locked tracks remembered longer) and remove the
+        // lock + track as soon as an object leaves its priority range
         for (int i = tracks.size() - 1; i >= 0; i--) {
             Track pt = tracks.get(i);
+            if (outOfRange(pt)) {
+                pt.locked = false;
+                tracks.remove(i);
+                continue;
+            }
             long ttl = pt.locked ? LOCKED_TTL_MS : TRACK_TTL_MS;
             if (nowMs - pt.lastMs > ttl) tracks.remove(i);
         }
 
         boolean[] used = new boolean[good.size()];
         List<Track> current = new ArrayList<>();
+        List<Track> drop = null;
 
         // 1) match existing tracks to detections: predicted centre + IoU +
         //    size ratio; vehicle subclass may drift (car<->truck) but the
@@ -519,15 +626,39 @@ public class VehicleDetector {
             if (best >= 0) {
                 used[best] = true;
                 updateTrack(t, good.get(best), nowMs);
-                current.add(t);
+                if (outOfRange(t)) {
+                    // Receded beyond the priority range -> lock removed + dropped.
+                    t.locked = false;
+                    if (drop == null) drop = new ArrayList<>();
+                    drop.add(t);
+                } else {
+                    current.add(t);
+                }
             }
         }
+        if (drop != null) tracks.removeAll(drop);
 
-        // 2) create tracks for unmatched detections
+        // 2) create tracks for unmatched detections, closest/most important
+        //    first; when slots are full evict the lowest-priority track.
         for (int i = 0; i < good.size(); i++) {
             if (used[i]) continue;
-            if (tracks.size() >= MAX_TRACKS) break;
             Det d = good.get(i);
+            String dl = labelFor((int) d.cls);
+            if (!inRangeForNew(dl, distanceFor(dl, d.bottom - d.top))) continue; // never create far tracks
+            if (tracks.size() >= MAX_TRACKS) {
+                // slots full: drop the lowest-priority existing track when the
+                // new detection is closer/more important (even if the old one
+                // matched this frame, so nearby traffic is never refused).
+                int worstIdx = -1;
+                float worstKey = -1e9f;
+                for (int k = 0; k < tracks.size(); k++) {
+                    float kk = priorityKey(tracks.get(k));
+                    if (kk > worstKey) { worstKey = kk; worstIdx = k; }
+                }
+                if (worstIdx < 0 || detPriorityKey(d) >= worstKey) continue;
+                Track evicted = tracks.remove(worstIdx);
+                current.remove(evicted);
+            }
             Track t = new Track();
             t.id = nextTrackId++;
             t.left = d.left; t.top = d.top; t.right = d.right; t.bottom = d.bottom;
@@ -541,6 +672,7 @@ public class VehicleDetector {
             t.prevRawH = d.bottom - d.top;
             t.prevRawCx = (d.left + d.right) / 2f;
             t.prevRawMs = nowMs;
+            t.distanceM = distanceFor(t.label, t.prevRawH);
             tracks.add(t);
             current.add(t);
         }
@@ -633,6 +765,12 @@ public class VehicleDetector {
             float age = ageMs / 1000f;
             float h0 = Math.max(0.02f, lt.bottom - lt.top);
             float hNew = clamp(h0 + lt.dhDt * age, 0.02f, 0.95f);
+            float dCoast = distanceFor(lt.label, hNew);
+            if (dCoast > 0 && dCoast > rangeLimitFor(lt)) {
+                lt.locked = false;
+                continue;
+            }
+            if (dCoast > 0) lt.distanceM = dCoast;
             float ratio = hNew / h0;
             float cx0 = (lt.left + lt.right) / 2f;
             float cxNew = clamp(cx0 + lt.dcxDt * age, 0.02f, 0.98f);
@@ -647,7 +785,13 @@ public class VehicleDetector {
                     (nowMs - Math.max(lt.firstMs, 1)) / 1000f, lt.hits, true));
         }
         lockedCount = lockedAgg;
-        Collections.sort(snapshot, (a, b) -> Float.compare(b.score, a.score));
+        // Priority order for the HUD: closest same-lane (closing first), then
+        // rear left/right blind-spot vehicles, then remaining nearby objects;
+        // capped so only the most relevant objects around the car are shown.
+        Collections.sort(snapshot, (a, b) -> Float.compare(priorityKey(a), priorityKey(b)));
+        if (snapshot.size() > MAX_SNAPSHOT) {
+            snapshot = new ArrayList<>(snapshot.subList(0, MAX_SNAPSHOT));
+        }
 
         // Rear risk fires on image TTC or the GPS-gap rule alone.
         if (!rearWarn) {
@@ -697,49 +841,52 @@ public class VehicleDetector {
         return clamp(distM * (dhDt / labelHNorm), 0f, 60f);
     }
 
-    /** Per-side radar occupancy from current + coasted vehicle tracks. */
+    /** Per-side radar occupancy from current + coasted vehicle tracks. The
+     *  closest (highest-priority) vehicle within blind-spot range wins. */
     private void updateRadar(List<Track> current, List<Track> all, long nowMs) {
         RadarState left = radarLeft, right = radarRight;
         Track bestL = null, bestR = null;
         float bestConfL = -1f, bestConfR = -1f;
+        float bestKeyL = Float.MAX_VALUE, bestKeyR = Float.MAX_VALUE;
         java.util.HashSet<Integer> curIds = new java.util.HashSet<>();
         for (Track ct : current) curIds.add(ct.id);
         for (Track t : all) {
             if (!t.vehicle) continue;
             long ageMs = nowMs - t.lastMs;
             boolean cur = curIds.contains(t.id);
-            if (!cur && ageMs > 2000) continue;
+            if (!cur && ageMs > 1200) continue;
             if (Float.isNaN(t.lateralLanes)) continue;
+            if (t.distanceM <= 0 || t.distanceM > ADJACENT_RANGE_M) continue;
             float conf = t.score * clamp(t.hits / 5f, 0.2f, 1f)
                     * (cur ? 1f : 0.65f) * (laneGeometryValid ? Math.max(0.3f, laneConfidence) : 0.3f);
-            if (t.side < 0 && conf > bestConfL) { bestConfL = conf; bestL = t; }
-            if (t.side > 0 && conf > bestConfR) { bestConfR = conf; bestR = t; }
+            if (conf < 0.18f) continue;
+            // closest vehicle per side; confirmed / merging gets a small nudge
+            float key = t.distanceM + (cur ? 0f : 4f)
+                    - ((t.cutIn || t.overtaking) ? 3f : 0f);
+            if (t.side < 0 && key < bestKeyL) { bestKeyL = key; bestConfL = conf; bestL = t; }
+            if (t.side > 0 && key < bestKeyR) { bestKeyR = key; bestConfR = conf; bestR = t; }
         }
         applyRadarSide(left, bestL, bestConfL, nowMs);
         applyRadarSide(right, bestR, bestConfR, nowMs);
     }
 
+    private void clearRadarSide(RadarState st) {
+        st.state = RadarState.CLEAR;
+        st.distanceM = -1f; st.closingMps = 0f; st.lateralLanes = 0f;
+        st.confidence = 0f; st.trackId = -1; st.label = ""; st.stale = false;
+    }
+
     private void applyRadarSide(RadarState st, Track t, float conf, long nowMs) {
-        if (t == null) {
-            st.state = RadarState.CLEAR;
-            st.distanceM = -1f; st.closingMps = 0f; st.lateralLanes = 0f;
-            st.confidence = 0f; st.trackId = -1; st.label = ""; st.stale = false;
-            return;
-        }
+        if (t == null || conf < 0.18f) { clearRadarSide(st); return; }
         boolean cur = (nowMs - t.lastMs) < 900;
         st.stale = !cur;
-        if (conf < 0.18f) {
-            st.state = RadarState.CLEAR;
-            st.confidence = conf;
-            return;
-        }
         float lat = Math.abs(t.lateralLanes);
         int s;
         if (t.cutIn) {
             s = RadarState.ENTERING;
         } else if (lat > 0.3f && lat < 0.72f) {
             s = RadarState.ENTERING;
-        } else if ((t.distanceM > 0 && t.distanceM < 14f) || t.bottom > 0.62f || t.overtaking) {
+        } else if ((t.distanceM > 0 && t.distanceM < 14f) || t.bottom > 0.62f) {
             s = RadarState.ALONGSIDE;
         } else {
             s = RadarState.APPROACHING;
@@ -783,8 +930,13 @@ public class VehicleDetector {
         t.vehicle = isVehicle(t.label);
         t.hits++;
         t.lastMs = nowMs;
-        if (t.vehicle && t.hits >= 4 && t.score >= 0.5f) t.locked = true;
         if (t.hits >= 3) classify(t);
+        // Lock only within the object's priority range (blind-spot zone).
+        if (outOfRange(t)) {
+            t.locked = false;
+        } else if (t.vehicle && t.hits >= 4 && t.score >= 0.5f) {
+            t.locked = true;
+        }
     }
 
     // Estimated gap distance from apparent size: dist = focal * realHeight / boxHeightPx.
