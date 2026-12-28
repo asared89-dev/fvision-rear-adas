@@ -24,10 +24,13 @@ public class LdwDetector {
     public static final int GH = 180;
 
     private static final int ROI_TOP = 100;
-    /** Band centre rows (y) used to sample lane edge columns. */
-    private static final int[] BANDS = {112, 128, 146, 162, 175};
-    private static final int BAND_HALF = 5;
+    /** Band centre rows (y) used to sample lane edge columns. More, thinner
+     *  bands resolve dashed lines and give stable per-side line fits. */
+    private static final int[] BANDS = {110, 119, 128, 137, 146, 155, 164, 172};
+    private static final int BAND_HALF = 3;
+    private static final int BAND_ROWS = 2 * BAND_HALF + 1;
     private static final float BOTTOM_Y = 176f;
+    private static final float WIDTH_TOP_Y = 110f;
 
     private static final int CALIB_MIN = 24;     // frames for initial calibration (~1-2 s)
     private static final int CALIB_WINDOW = 120; // rolling window of valid samples
@@ -106,9 +109,12 @@ public class LdwDetector {
     private final float[] feat = new float[LaneAi.N_IN];
     private final int[][] candX = new int[BANDS.length][MAX_CAND];
     private final float[][] candScore = new float[BANDS.length][MAX_CAND];
+    private final float[][] candEff = new float[BANDS.length][MAX_CAND];
     private final int[] candN = new int[BANDS.length];
-    private final int[] bandY = new int[BANDS.length];
-    private final float[] bandEff = new float[MAX_CAND];
+    private final int[] fitLX = new int[BANDS.length];
+    private final int[] fitRX = new int[BANDS.length];
+    private final float[] fitLW = new float[BANDS.length];
+    private final float[] fitRW = new float[BANDS.length];
 
     // Auto-calibration state.
     private final float[] hzBuf = new float[CALIB_WINDOW];
@@ -299,73 +305,114 @@ public class LdwDetector {
         float thr = (float) (mean + manualSens * std);
 
         // --- 2) candidate edge columns per band + 3) AI scoring -----------
-        int[] lxs = new int[BANDS.length];
-        int[] rxs = new int[BANDS.length];
-        java.util.Arrays.fill(lxs, -1);
-        java.util.Arrays.fill(rxs, -1);
-        int nL = 0, nR = 0;
+        java.util.Arrays.fill(fitLX, -1);
+        java.util.Arrays.fill(fitRX, -1);
+        java.util.Arrays.fill(fitLW, 0f);
+        java.util.Arrays.fill(fitRW, 0f);
+        boolean havePred = hasLastFit && lastFitMs > 0 && nowMs >= lastFitMs
+                && (nowMs - lastFitMs) <= 1500;
+        boolean aiReady = ai.isReady();
+        // Reject candidate edges whose peak gradient is barely above the image
+        // gradient mean (noise/texture only, e.g. blank or featureless frames).
+        float edgeGate = Math.max(30f, (float) mean * 4.0f);
         for (int bi = 0; bi < BANDS.length; bi++) {
             int yC = BANDS[bi];
-            bandY[bi] = yC;
             java.util.Arrays.fill(hist, 0);
-            for (int y = Math.max(ROI_TOP + 1, yC - BAND_HALF); y <= Math.min(GH - 2, yC + BAND_HALF); y++) {
+            int yFrom = Math.max(ROI_TOP + 1, yC - BAND_HALF);
+            int yTo = Math.min(GH - 2, yC + BAND_HALF);
+            int rows = Math.max(1, yTo - yFrom + 1);
+            for (int y = yFrom; y <= yTo; y++) {
                 int row = y * GW;
                 for (int x = 1; x < GW - 1; x++) {
                     if (mag[row + x] > thr) hist[x]++;
                 }
             }
             System.arraycopy(hist, 0, histKeep[bi], 0, GW);
-            int nCand = collectCandidates(hist, 6, GW - 7, MAX_CAND, candX[bi], candScore[bi]);
+            int nRaw = collectCandidates(hist, 2, GW - 3, MAX_CAND, candX[bi], candScore[bi]);
+            int nCand = 0;
+            for (int k = 0; k < nRaw; k++) {
+                int x = candX[bi][k];
+                float peak = 0f;
+                for (int y = yFrom; y <= yTo; y++) {
+                    float mv = mag[y * GW + x];
+                    if (mv > peak) peak = mv;
+                }
+                if (peak < edgeGate) continue;
+                candX[bi][nCand] = x;
+                candScore[bi][nCand] = candScore[bi][k];
+                nCand++;
+            }
             candN[bi] = nCand;
-            if (nCand < 2) continue;
-            boolean aiReady = ai.isReady();
+            if (nCand == 0) continue;
+
+            float predL = 0f, predR = 0f;
+            boolean bandPred = false;
+            if (havePred) {
+                predL = lastAL * yC + lastBL;
+                predR = lastAR * yC + lastBR;
+                if (predR - predL > 16f) bandPred = true;
+            }
             for (int k = 0; k < nCand; k++) {
-                float prob = ai.predict(laneFeatures(lum, candX[bi][k], yC, candScore[bi][k] / (2f * BAND_HALF + 1f)));
-                float eff = aiReady ? candScore[bi][k] * (0.6f + 0.8f * prob) : candScore[bi][k];
+                int x = candX[bi][k];
+                float prob = ai.predict(laneFeatures(lum, x, yC, candScore[bi][k] / rows));
+                float eff = aiReady ? candScore[bi][k] * (0.6f + 0.8f * prob)
+                        : candScore[bi][k];
                 // Temporal consistency vs the last confident fit (strong once
                 // calibrated, mild during acquisition): transient edges such
                 // as the following vehicle's outline are deprioritised.
-                if (hasLastFit) {
-                    int pl = clampInt(Math.round(lastAL * yC + lastBL), 0, GW - 1);
-                    int pr = clampInt(Math.round(lastAR * yC + lastBR), 0, GW - 1);
-                    int d = Math.min(Math.abs(candX[bi][k] - pl), Math.abs(candX[bi][k] - pr));
-                    eff *= calibrated
-                            ? (d < 8 ? 1.15f : d < 20 ? 1.0f : d < 40 ? 0.85f : 0.65f)
-                            : (d < 8 ? 1.10f : d < 20 ? 1.0f : d < 40 ? 0.90f : 0.75f);
+                if (bandPred) {
+                    float d = Math.min(Math.abs(x - predL), Math.abs(x - predR));
+                    float tf = d < 8f ? 1.15f : d < 20f ? 1.0f : d < 40f ? 0.85f : 0.65f;
+                    eff *= calibrated ? tf : (0.35f + 0.65f * tf);
                 }
-                bandEff[k] = eff;
+                candEff[bi][k] = eff;
             }
-            // Best pair by combined strength + midpoint consistency with the
-            // expected lane centre (rejects off-centre vehicle-edge pairs).
-            float expectedC = 160f + (calibrated ? centerBias : 0f) + manualBiasAdj;
-            if (!calibrated && hasLastFit) {
-                expectedC = 0.5f * ((lastAL * yC + lastBL) + (lastAR * yC + lastBR));
+
+            // Reference lane-edge positions for this band: either the temporal
+            // prediction from the last confident fit, or the calibrated
+            // perspective prior (vanishing point + lane centre bias + width).
+            if (bandPred) {
+                selectBand(bi, nCand, predL, predR,
+                        clamp(0.18f * lastFitWidth + 8f, 14f, 44f));
+            } else {
+                float hzRef = calibrated ? horizonY : 88f + manualHorizonAdj;
+                float tY = clamp((yC - hzRef) / Math.max(12f, BOTTOM_Y - hzRef), 0.08f, 1.15f);
+                float expC = 160f + (centerBias + manualBiasAdj) * tY;
+                float halfW = 0.5f * refLaneWidth * tY;
+                selectBand(bi, nCand, expC - halfW, expC + halfW,
+                        clamp(0.55f * halfW + 16f, 20f, 65f));
             }
-            int best1 = -1, best2 = -1;
-            float bestPairScore = -1e9f;
-            for (int i = 0; i < nCand; i++) {
-                for (int j = i + 1; j < nCand; j++) {
-                    int xi = candX[bi][i], xj = candX[bi][j];
-                    if (Math.abs(xj - xi) < 28) continue;
-                    float pairScore = bandEff[i] + bandEff[j]
-                            - 0.12f * Math.abs((xi + xj) * 0.5f - expectedC);
-                    if (pairScore > bestPairScore) {
-                        bestPairScore = pairScore; best1 = i; best2 = j;
-                    }
-                }
-            }
-            if (best1 < 0 || best2 < 0) continue;
-            int x1 = candX[bi][best1], x2 = candX[bi][best2];
-            if (x1 < x2) { lxs[bi] = x1; rxs[bi] = x2; }
-            else { lxs[bi] = x2; rxs[bi] = x1; }
-            nL++; nR++;
         }
 
-        // --- 4) robust line fit (outlier rejection) ------------------------
-        float[] fitL = fitLineRobust(lxs, bandY);
-        float[] fitR = fitLineRobust(rxs, bandY);
+        // --- 4) robust line fit (pair consensus + outlier rejection) --------
+        float[] fitL = fitLineRobust(fitLX, fitLW, BANDS);
+        float[] fitR = fitLineRobust(fitRX, fitRW, BANDS);
         boolean ok = fitL != null && fitR != null;
-        result.diagBands = nL;
+        if (!ok && havePred) {
+            // The temporal prediction may be stale after an abrupt lane shift:
+            // retry with the geometric perspective prior in the same frame.
+            java.util.Arrays.fill(fitLX, -1);
+            java.util.Arrays.fill(fitRX, -1);
+            java.util.Arrays.fill(fitLW, 0f);
+            java.util.Arrays.fill(fitRW, 0f);
+            float hzRef = calibrated ? horizonY : 88f + manualHorizonAdj;
+            for (int bi = 0; bi < BANDS.length; bi++) {
+                int nCand = candN[bi];
+                if (nCand == 0) continue;
+                int yC = BANDS[bi];
+                float tY = clamp((yC - hzRef) / Math.max(12f, BOTTOM_Y - hzRef), 0.08f, 1.15f);
+                float expC = 160f + (centerBias + manualBiasAdj) * tY;
+                float halfW = 0.5f * refLaneWidth * tY;
+                selectBand(bi, nCand, expC - halfW, expC + halfW,
+                        clamp(0.55f * halfW + 16f, 20f, 65f));
+            }
+            fitL = fitLineRobust(fitLX, fitLW, BANDS);
+            fitR = fitLineRobust(fitRX, fitRW, BANDS);
+            ok = fitL != null && fitR != null;
+        }
+        int inlL = ok ? countInliers(fitLX, BANDS, fitL[0], fitL[1]) : 0;
+        int inlR = ok ? countInliers(fitRX, BANDS, fitR[0], fitR[1]) : 0;
+        result.diagBands = inlL + inlR;
         if (!ok) { result.diagStage = 0; result.diagWidth = 0; result.diagHz = -1; }
         float aL = 0, bL = 0, aR = 0, bR = 0;
         if (ok) {
@@ -376,6 +423,22 @@ public class LdwDetector {
             // so validate on the opening angle between the two lines instead.
             float opening = aR - aL;
             ok = opening > 0.12f && opening < 6f;
+        }
+        // Gentle temporal smoothing when the new fit is consistent with the
+        // previous one: stabilises sparse/dashed frames without lagging a lane
+        // change (large jumps bypass smoothing).
+        if (ok && havePred) {
+            float xLB0 = aL * BOTTOM_Y + bL, xRB0 = aR * BOTTOM_Y + bR;
+            float pLB = lastAL * BOTTOM_Y + lastBL, pRB = lastAR * BOTTOM_Y + lastBR;
+            float tol = Math.max(18f, 0.22f * lastFitWidth);
+            if (Math.abs(xLB0 - pLB) <= tol && Math.abs(xRB0 - pRB) <= tol) {
+                float saL = 0.65f * aL + 0.35f * lastAL;
+                float sbL = 0.65f * bL + 0.35f * lastBL;
+                float saR = 0.65f * aR + 0.35f * lastAR;
+                float sbR = 0.65f * bR + 0.35f * lastBR;
+                float op2 = saR - saL;
+                if (op2 > 0.12f && op2 < 6f) { aL = saL; bL = sbL; aR = saR; bR = sbR; }
+            }
         }
 
         result.calibrated = calibrated;
@@ -392,8 +455,8 @@ public class LdwDetector {
             float xRB = aR * BOTTOM_Y + bR;
             float width = xRB - xLB;
             float hz = (bR - bL) / (aL - aR);
-            float widthTop = width - (aR - aL) * (BOTTOM_Y - 112f);
-            result.diagBands = nL;
+            float widthTop = width - (aR - aL) * (BOTTOM_Y - WIDTH_TOP_Y);
+            result.diagBands = inlL + inlR;
             result.diagWidth = width;
             result.diagHz = hz;
             result.diagStage = 1;
@@ -410,7 +473,7 @@ public class LdwDetector {
                     // --- 5) calibration sample (skip if horizon cue disagrees)
                     boolean horizonOk = prior <= 0 || Math.abs(hz - prior) <= 48f;
                     // scene quality: fit support + edge contrast + AI agreement
-                    float support = (nL + nR) / (2f * BANDS.length);
+                    float support = (inlL + inlR) / (2f * BANDS.length);
                     float contrast = (float) Math.max(0f, Math.min(1f, (thr / (mean + 1.0) - 1f) / 2.2f));
                     lastAL = aL; lastBL = bL; lastAR = aR; lastBR = bR; hasLastFit = true;
                     boolean speedOk = egoSpeedKmh > 8f; // unknown(parked/no-fix) must not collect
@@ -421,9 +484,9 @@ public class LdwDetector {
                     long candDt = lastTimeMs == 0 ? 100 : Math.max(1, nowMs - lastTimeMs);
                     float candTrend = hasSmoothed
                             ? (candOff - smoothedOffset) * 1000f / candDt : 0f;
-                    boolean stableNow = support >= 0.75f && Math.abs(candTrend) <= 18f;
+                    boolean stableNow = support >= 0.45f && Math.abs(candTrend) <= 55f;
                     stableStreak = stableNow ? stableStreak + 1 : 0;
-                    boolean collectOk = horizonOk && speedOk && stableStreak >= 8;
+                    boolean collectOk = horizonOk && speedOk && stableStreak >= 6;
                     float aiProb = trainAi(lum, aL, bL, aR, bR, speedOk);
 
                     if (collectOk) {
@@ -499,11 +562,35 @@ public class LdwDetector {
         }
         // Keep learning from calibrated expectations even when this frame's
         // geometric fit failed, so the classifier never goes stale.
-        if (calibrated && hasLastFit && egoSpeedKmh > 8f) trainAiFromPredicted(lum, thr);
+        if (calibrated && hasLastFit && nowMs >= lastFitMs && nowMs - lastFitMs <= 1500
+                && egoSpeedKmh > 8f) trainAiFromPredicted(lum, thr);
         if (!noLane(nowMs)) {
             // short-lived coasted geometry published by noLane()
         }
         return result;
+    }
+
+    /** Chooses the left and right lane-edge candidate for one band near the
+     *  reference edges. Left and right are selected independently so a
+     *  missing/dashed line on one side never discards the other side. */
+    private void selectBand(int bi, int nCand, float refL, float refR, float gate) {
+        int bL = -1, bR = -1;
+        float sL = -1e9f, sR = -1e9f;
+        for (int k = 0; k < nCand; k++) {
+            int x = candX[bi][k];
+            float eff = candEff[bi][k];
+            float dL = Math.abs(x - refL);
+            float dR = Math.abs(x - refR);
+            if (dL <= gate && dL <= dR) {
+                float s = eff - 0.30f * dL;
+                if (s > sL) { sL = s; bL = k; }
+            } else if (dR <= gate) {
+                float s = eff - 0.30f * dR;
+                if (s > sR) { sR = s; bR = k; }
+            }
+        }
+        if (bL >= 0) { fitLX[bi] = candX[bi][bL]; fitLW[bi] = Math.max(1f, candEff[bi][bL]); }
+        if (bR >= 0) { fitRX[bi] = candX[bi][bR]; fitRW[bi] = Math.max(1f, candEff[bi][bR]); }
     }
 
     /** Publishes a short-lived coasted lane (<=700ms) after a fresh fit.
@@ -561,6 +648,8 @@ public class LdwDetector {
 
     /** Greedy local-maxima picker; returns up to maxN columns separated by >= 6 px. */
     private int collectCandidates(int[] h, int from, int to, int maxN, int[] outX, float[] outScore) {
+        if (from < 2) from = 2;
+        if (to > GW - 3) to = GW - 3;
         int count = 0;
         for (int k = 0; k < maxN; k++) {
             int bestX = -1, bestScore = 0;
@@ -630,12 +719,22 @@ public class LdwDetector {
                     / (2f * BAND_HALF + 1f);
             float hsR = (histKeep[bi][xr - 1] + histKeep[bi][xr] + histKeep[bi][xr + 1])
                     / (2f * BAND_HALF + 1f);
+            // Edge evidence in a 5-column window around the predicted edge
+            // (covers Sobel peaks on either side of a stripe). Dashed-line gaps
+            // have no evidence, so they must not train as positives.
+            float evL = 0f, evR = 0f;
+            for (int d = -2; d <= 2; d++) {
+                int cl = clampInt(xl + d, 0, GW - 1);
+                int cr = clampInt(xr + d, 0, GW - 1);
+                evL += histKeep[bi][cl];
+                evR += histKeep[bi][cr];
+            }
             float pL = ai.predict(laneFeatures(lum, xl, yC, hsL));
-            if (doTrain) ai.train(feat, 1f);
+            if (doTrain && evL >= 2.5f) ai.train(feat, 1f);
             float pR = ai.predict(laneFeatures(lum, xr, yC, hsR));
-            if (doTrain) ai.train(feat, 1f);
-            probSum += pL + pR;
-            probN += 2;
+            if (doTrain && evR >= 2.5f) ai.train(feat, 1f);
+            if (evL >= 2.5f) { probSum += pL; probN++; }
+            if (evR >= 2.5f) { probSum += pR; probN++; }
             // negative: strongest candidate edge in this band that is NOT on a lane
             int negX = -1;
             float negHs = 0.25f;
@@ -699,48 +798,83 @@ public class LdwDetector {
 
     // ---- robust linear fit -------------------------------------------------
 
-    private float[] fitLineRobust(int[] xs, int[] ys) {
+    /**
+     * Robust weighted line fit x = a*y + b over per-band samples (x<0 = missing
+     * band). Exhaustive two-point consensus over the (at most 8) valid samples
+     * picks the line with the largest weighted inlier support; noisy or stray
+     * shoulder/vehicle edges therefore cannot pull the fit. Falls back to null
+     * unless at least 3 bands agree.
+     */
+    private float[] fitLineRobust(int[] xs, float[] w, int[] ys) {
         int n = xs.length;
-        boolean[] use = new boolean[n];
-        int used = 0;
+        int valid = 0;
+        for (int i = 0; i < n; i++) if (xs[i] >= 0) valid++;
+        if (valid < 3) return null;
+        boolean found = false;
+        float bestA = 0f, bestB = 0f, bestScore = -1e18f;
         for (int i = 0; i < n; i++) {
-            if (xs[i] >= 0) { use[i] = true; used++; }
-        }
-        if (used < 3) return null;
-        float[] ab = null;
-        for (int iter = 0; iter < 3; iter++) {
-            ab = fitLine(xs, ys, use);
-            if (ab == null) return null;
-            int worst = -1;
-            float worstRes = 8f;
-            for (int i = 0; i < n; i++) {
-                if (!use[i]) continue;
-                float r = Math.abs(ab[0] * ys[i] + ab[1] - xs[i]);
-                if (r > worstRes) { worstRes = r; worst = i; }
+            if (xs[i] < 0) continue;
+            for (int j = i + 1; j < n; j++) {
+                if (xs[j] < 0) continue;
+                float dy = ys[j] - ys[i];
+                if (Math.abs(dy) < 4f) continue;
+                float a = (xs[j] - xs[i]) / dy;
+                if (a < -16f || a > 16f) continue;
+                float b = xs[i] - a * ys[i];
+                float wsum = 0f, esum = 0f;
+                int inl = 0;
+                for (int k = 0; k < n; k++) {
+                    if (xs[k] < 0) continue;
+                    float r = Math.abs(a * ys[k] + b - xs[k]);
+                    if (r <= 5.5f) {
+                        float wk = Math.max(0.5f, w[k]);
+                        wsum += wk;
+                        esum += wk * r * r;
+                        inl++;
+                    }
+                }
+                if (inl < 3) continue;
+                float score = wsum - 0.10f * esum;
+                if (!found || score > bestScore) {
+                    found = true; bestScore = score; bestA = a; bestB = b;
+                }
             }
-            if (worst < 0 || used <= 3) break;
-            use[worst] = false;
-            used--;
         }
-        return ab;
+        if (!found) return null;
+        float a = bestA, b = bestB;
+        for (int iter = 0; iter < 2; iter++) {
+            float[] ab = fitLineWeighted(xs, ys, w, a, b, iter == 0 ? 6.5f : 5f);
+            if (ab != null) { a = ab[0]; b = ab[1]; }
+        }
+        if (countInliers(xs, ys, a, b) < 3) return null;
+        return new float[]{a, b};
     }
 
-    private float[] fitLine(int[] xs, int[] ys, boolean[] use) {
-        float nn = 0, sy = 0, sx = 0, syy = 0, sxy = 0;
+    private float[] fitLineWeighted(int[] xs, int[] ys, float[] w, float a0, float b0, float tol) {
+        float sw = 0, sy = 0, sx = 0, syy = 0, sxy = 0;
+        int inl = 0;
         for (int i = 0; i < xs.length; i++) {
-            if (!use[i]) continue;
-            nn++;
-            sy += ys[i];
-            sx += xs[i];
-            syy += ys[i] * ys[i];
-            sxy += ys[i] * xs[i];
+            if (xs[i] < 0) continue;
+            if (Math.abs(a0 * ys[i] + b0 - xs[i]) > tol) continue;
+            float wi = Math.max(0.5f, w[i]);
+            sw += wi; sy += wi * ys[i]; sx += wi * xs[i];
+            syy += wi * ys[i] * ys[i]; sxy += wi * ys[i] * xs[i];
+            inl++;
         }
-        if (nn < 3) return null;
-        float den = nn * syy - sy * sy;
+        if (inl < 3) return null;
+        float den = sw * syy - sy * sy;
         if (den < 1e-3f) return null;
-        float a = (nn * sxy - sy * sx) / den;
-        float b = (sx - a * sy) / nn;
+        float a = (sw * sxy - sy * sx) / den;
+        float b = (sx - a * sy) / sw;
         return new float[]{a, b};
+    }
+
+    private static int countInliers(int[] xs, int[] ys, float a, float b) {
+        int c = 0;
+        for (int i = 0; i < xs.length; i++) {
+            if (xs[i] >= 0 && Math.abs(a * ys[i] + b - xs[i]) <= 6.5f) c++;
+        }
+        return c;
     }
 
     // ---- auto-calibration --------------------------------------------------

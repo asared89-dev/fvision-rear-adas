@@ -38,7 +38,6 @@ public class OverlayView extends View {
     private final Paint tagText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerBg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerText = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rulerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rulerText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path lanePath = new Path();
@@ -99,10 +98,6 @@ public class OverlayView extends View {
         bannerText.setTypeface(Typeface.DEFAULT_BOLD);
         bannerText.setTextAlign(Paint.Align.CENTER);
 
-        guidePaint.setStyle(Paint.Style.STROKE);
-        guidePaint.setColor(0x33FFFFFF);
-        guidePaint.setPathEffect(new DashPathEffect(new float[]{dp(10), dp(8)}, 0));
-
         rulerPaint.setStyle(Paint.Style.STROKE);
         rulerPaint.setColor(0x4DFFFFFF);
         rulerPaint.setStrokeWidth(dp(1f));
@@ -152,10 +147,7 @@ public class OverlayView extends View {
         LdwDetector.Result r = ldw.getResult();
         computeVideoRect(w, h);
 
-        if (!adasOn) {
-            drawGuide(canvas, w, h);
-            return;
-        }
+        if (!adasOn) return;
 
         // --- lane overlay -------------------------------------------------
         if (ldwOn && r.laneFound) {
@@ -194,8 +186,6 @@ public class OverlayView extends View {
             float cx = (lB + rB) / 2f;
             lanePaint.setStrokeWidth(dp(2));
             canvas.drawLine(cx - dp(10), bottomY - dp(6), cx + dp(10), bottomY - dp(6), lanePaint);
-        } else {
-            drawGuide(canvas, w, h);
         }
 
         if (rulerOn) drawRuler(canvas, w, h, r);
@@ -377,21 +367,6 @@ public class OverlayView extends View {
     }
     private float mapNormY(float normY) {
         return vidOY + normY * vidH;
-    }
-
-    private void drawGuide(Canvas canvas, int w, int h) {
-        float bottomY = vidOY + vidH * 0.84f;
-        float topY = vidOY + vidH * 0.44f;
-        float halfBottom = vidW * 0.155f;
-        float halfTop = vidW * 0.045f;
-        float centerX = vidOX + vidW / 2f;
-        guidePaint.setStrokeWidth(dp(1.5f));
-        lanePath.reset();
-        lanePath.moveTo(centerX - halfBottom, bottomY);
-        lanePath.lineTo(centerX - halfTop, topY);
-        lanePath.lineTo(centerX + halfTop, topY);
-        lanePath.lineTo(centerX + halfBottom, bottomY);
-        canvas.drawPath(lanePath, guidePaint);
     }
 
     private void drawBanner(Canvas canvas, int w, int h, String text, int bgColor, int textColor) {

@@ -210,6 +210,7 @@ public class VehicleDetector {
         float ttc = -1f;
         int side = 0;
         boolean rearRisk = false;
+        int rearStreak = 0;
         boolean overtaking = false;
         float risk = 0f;
         boolean cutIn = false;
@@ -683,7 +684,8 @@ public class VehicleDetector {
         String rearVeh = "";
         float rearDist = -1f;
         boolean rearWarn = false;
-        float rearTtc = Float.MAX_VALUE;
+        float rearTtc = -1f;
+        float rearSelDist = Float.MAX_VALUE;
         String rearWarnLabel = "";
         boolean overt = false;
         int overtSide = 0;
@@ -729,10 +731,18 @@ public class VehicleDetector {
                 if (t.distanceM > 0 && (rearDist < 0 || t.distanceM < rearDist)) {
                     rearDist = t.distanceM;
                 }
-                if (t.rearRisk && t.ttc > 0 && t.ttc < rearTtc) {
-                    rearWarn = true;
-                    rearTtc = t.ttc;
-                    rearWarnLabel = t.label;
+                if (t.rearRisk) {
+                    float candTtc = rearTtcFor(t);
+                    boolean better = !rearWarn
+                            || (candTtc > 0 && (rearTtc <= 0 || candTtc < rearTtc))
+                            || (candTtc <= 0 && rearTtc <= 0
+                                && t.distanceM > 0 && t.distanceM < rearSelDist);
+                    if (better) {
+                        rearWarn = true;
+                        rearTtc = candTtc;
+                        rearSelDist = t.distanceM > 0 ? t.distanceM : Float.MAX_VALUE;
+                        rearWarnLabel = t.label;
+                    }
                 }
             }
             if (t.overtaking) {
@@ -793,10 +803,16 @@ public class VehicleDetector {
             snapshot = new ArrayList<>(snapshot.subList(0, MAX_SNAPSHOT));
         }
 
-        // Rear risk fires on image TTC or the GPS-gap rule alone.
+        // Rear risk fires on image TTC or the GPS-gap/close-gap rules alone;
+        // always publish a finite TTC (never Float.MAX_VALUE) to the HUD.
         if (!rearWarn) {
             for (Track rt : current) {
-                if (rt.vehicle && rt.rearRisk) { rearWarn = true; rearWarnLabel = rt.label; break; }
+                if (rt.vehicle && rt.rearRisk) {
+                    rearWarn = true;
+                    rearWarnLabel = rt.label;
+                    rearTtc = rearTtcFor(rt);
+                    break;
+                }
             }
         }
         updateRadar(current, tracks, nowMs);
@@ -805,7 +821,7 @@ public class VehicleDetector {
         rearVehicleLabel = rearVeh;
         rearDistanceM = rearVeh.isEmpty() ? -1f : rearDist;
         rearCollisionWarning = rearWarn;
-        rearTtcSec = rearWarn ? rearTtc : -1f;
+        rearTtcSec = (rearWarn && rearTtc > 0 && rearTtc < 60f) ? rearTtc : -1f;
         rearWarnLabel = rearWarnLabel;
         overtakeWarning = overt;
         overtakeSide = overt ? overtSide : 0;
@@ -834,6 +850,16 @@ public class VehicleDetector {
         float centre = (lx + rx) * 0.5f;
         float objX = cxNorm * LdwDetector.GW;
         return (objX - centre) / width;
+    }
+
+    /** Best available TTC for a rear-risk track: image TTC when valid, else
+     *  gap / closing-speed time; -1 when neither can be estimated. */
+    private static float rearTtcFor(Track t) {
+        if (t.ttc > 0f) return t.ttc;
+        if (t.distanceM > 0f && t.closingMps > 0.2f) {
+            return clamp(t.distanceM / t.closingMps, 0.1f, 60f);
+        }
+        return -1f;
     }
 
     private static float closingFor(float distM, float dhDt, float labelHNorm) {
@@ -910,9 +936,14 @@ public class VehicleDetector {
         if (t.hits <= 1) {
             t.dhDt = rateH;
             t.dcxDt = rateCx;
+        } else if (t.hits == 2) {
+            t.dhDt = 0.50f * t.dhDt + 0.50f * rateH;
+            t.dcxDt = 0.50f * t.dcxDt + 0.50f * rateCx;
         } else {
-            t.dhDt = 0.55f * t.dhDt + 0.45f * rateH;
-            t.dcxDt = 0.55f * t.dcxDt + 0.45f * rateCx;
+            // Slightly heavier smoothing after lock-on: detector box-height
+            // jitter must not create phantom closing/TTC spikes.
+            t.dhDt = 0.65f * t.dhDt + 0.35f * rateH;
+            t.dcxDt = 0.65f * t.dcxDt + 0.35f * rateCx;
         }
         t.prevRawH = newH;
         t.prevRawCx = newCx;
@@ -960,7 +991,7 @@ public class VehicleDetector {
     private void classify(Track t) {
         float h = t.bottom - t.top;
         float cx = (t.left + t.right) / 2f;
-        t.ttc = (t.dhDt > 0.02f && h > 0.06f) ? h / t.dhDt : -1f;
+        t.ttc = (t.dhDt > 0.02f && h > 0.06f) ? clamp(h / t.dhDt, 0.1f, 30f) : -1f;
         t.distanceM = distanceFor(t.label, h);
         t.closingMps = (t.distanceM > 0 && h > 0) ? closingFor(t.distanceM, t.dhDt, h) : -1f;
         float latNow = lateralLanesFor(cx, t.bottom);
@@ -990,6 +1021,7 @@ public class VehicleDetector {
                 + 0.20f * proximity + 0.12f * sizeScore;
         if (!t.vehicle) {
             // pedestrians / cyclists / other objects: proximity-dominant score
+            t.rearStreak = 0;
             t.risk = clamp(0.65f * baseRisk + 0.12f * proximity, 0f, 1f);
             return;
         }
@@ -1009,18 +1041,28 @@ public class VehicleDetector {
 
         if (rawSide == 0) {
             // Ego lane (directly behind the car): collision risk from image
-            // TTC, fused with GPS ego speed + estimated gap distance
-            // (gap < ~1.1s of travel while closing = tailgating risk).
+            // TTC, fused with GPS ego speed + estimated gap distance.
             boolean ttcRisk = t.ttc > 0 && t.ttc < 3.0f && h > 0.10f;
             float vMs = egoSpeedKmh > 2 ? egoSpeedKmh / 3.6f : -1f;
+            // Short following gap while closing (gap < ~1.2s of travel).
             boolean gapRisk = vMs > 5f && t.distanceM > 0
-                    && t.distanceM < vMs * 1.1f && t.dhDt > 0.015f && h > 0.05f;
-            if (t.bottom > 0.45f && (ttcRisk || gapRisk)) {
-                t.rearRisk = true;
-            }
+                    && t.distanceM < vMs * 1.2f && h > 0.06f
+                    && (t.dhDt > 0.02f || (t.closingMps > 0.6f && t.dhDt > 0.008f));
+            // Very close follower even at low/unknown speed: only needs a
+            // slight positive closing rate.
+            boolean closeRisk = vMs > 2f && t.distanceM > 0
+                    && t.distanceM < Math.max(4.0f, vMs * 0.35f) && h > 0.10f
+                    && t.dhDt > 0.008f;
+            boolean candidate = t.bottom > 0.45f && (ttcRisk || gapRisk || closeRisk);
+            // Require two consecutive classifications so a single noisy box
+            // growth cannot fire the rear-collision banner.
+            if (candidate) t.rearStreak++;
+            else t.rearStreak = 0;
+            t.rearRisk = t.rearStreak >= 2;
         } else {
             // Adjacent lane: approaching quickly from behind, or already large
             // alongside (passing / in the blind-spot zone).
+            t.rearStreak = 0;
             boolean adjacent = t.bottom > 0.42f && h > 0.08f && cx > 0.03f && cx < 0.97f;
             boolean fastApproach = t.ttc > 0 && t.ttc < 3.5f && h > 0.12f && t.dhDt > 0.04f;
             boolean alongside = h > 0.30f && t.bottom > 0.55f;
