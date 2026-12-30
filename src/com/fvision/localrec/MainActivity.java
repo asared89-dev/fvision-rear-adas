@@ -36,6 +36,7 @@ import javax.microedition.khronos.opengles.GL10;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.fvision.camera.adas.bean.AdasModel;
@@ -107,7 +108,9 @@ public class MainActivity extends Activity {
     private Button soundButton;
     private Button flipButton;
     private FrameLayout surfaceContainer;
-    private LinearLayout buttonsColumn;
+    private ScrollView buttonsScroll;
+    private LinearLayout buttonsColA, buttonsColB;
+    private View chipsRowView;
     private TextView versionView;
     private FlippedYuvView yuvFlipView;
     private volatile boolean flipView = true;
@@ -135,8 +138,16 @@ public class MainActivity extends Activity {
     private int aiSaveTick = 0;
     private String appVersionName = "?";
     private View lanePanelView;
+    private TextView laneSub;
     private TextView horizVal, biasVal, widthVal, sensVal;
     private float manHadj = 0f, manBadj = 0f, manWadj = 0f, manSens = 1.5f;
+    private int calibTapCount = 0;
+    private final float[] calibTapX = new float[4];
+    private final float[] calibTapY = new float[4];
+    private boolean calibGuideValid = false;
+    private float calibGuideAL, calibGuideBL, calibGuideAR, calibGuideBR, calibGuideHz;
+    private static final String CALIB_INTRO =
+            "Tap the top and bottom of one lane line, then the top and bottom of the other lane line.";
     private int ldwLogTick = 0;
     private int[] lumReuse = null;
     private boolean surfaceReady = false;
@@ -824,12 +835,23 @@ public class MainActivity extends Activity {
         chipsRow.addView(overtakeChip.view);
         chipsRow.addView(speedChip.view);
         chipsRow.addView(objectsChip.view);
+        chipsRowView = chipsRow;
         bottomRow.addView(chipsRow, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        LinearLayout buttons = new LinearLayout(this);
-        buttonsColumn = buttons;
-        buttons.setOrientation(LinearLayout.VERTICAL);
-        buttons.setGravity(Gravity.END);
+        // Settings controls use a compact two-column grid inside a bounded
+        // ScrollView so the button stack never crowds/overlaps the top bar or
+        // runs off small split-screen displays.
+        LinearLayout buttonsGrid = new LinearLayout(this);
+        buttonsGrid.setOrientation(LinearLayout.HORIZONTAL);
+        buttonsGrid.setGravity(Gravity.BOTTOM);
+        LinearLayout colA = new LinearLayout(this);
+        colA.setOrientation(LinearLayout.VERTICAL);
+        colA.setGravity(Gravity.END);
+        LinearLayout colB = new LinearLayout(this);
+        colB.setOrientation(LinearLayout.VERTICAL);
+        colB.setGravity(Gravity.END);
+        buttonsColA = colA;
+        buttonsColB = colB;
         adasButton = makeButton("ADAS ON", true);
         adasButton.setOnClickListener(v -> {
             customEnabled = !customEnabled;
@@ -879,23 +901,12 @@ public class MainActivity extends Activity {
         versionView.setTypeface(Typeface.DEFAULT_BOLD);
         versionView.setGravity(Gravity.END);
         versionView.setPadding(0, 0, dp(4), dp(2));
-        buttons.addView(versionView, 0);
-        buttons.addView(adasButton);
-        buttons.addView(ldwButton);
-        buttons.addView(soundButton);
-        buttons.addView(testSoundButton);
-        buttons.addView(debugButton);
-        buttons.addView(restartButton);
-        buttons.addView(resetCalibButton);
-        Button laneCalibButton = makeButton("Lane calib.", false);
-        laneCalibButton.setOnClickListener(v -> {
-            if (bottomRowView != null) bottomRowView.setVisibility(View.GONE);
-            if (settingsButton != null) settingsButton.setVisibility(View.GONE);
-            if (lanePanelView != null) lanePanelView.setVisibility(View.VISIBLE);
-            if (overlayView != null) overlayView.setRulerOn(true);
-        });
-        buttons.addView(laneCalibButton);
-        flipButton = makeButton(flipView ? "Flip view ON" : "Flip view OFF", false);
+
+        // Two balanced columns (4/5 rows) instead of one tall 9-button stack.
+        addSettingView(colA, versionView, false);
+        addSettingButton(colA, adasButton);
+        addSettingButton(colA, ldwButton);
+        addSettingButton(colA, flipButton = makeButton(flipView ? "Flip view ON" : "Flip view OFF", false));
         flipButton.setOnClickListener(v -> {
             flipView = !flipView;
             getSharedPreferences(AI_PREFS, MODE_PRIVATE).edit()
@@ -907,8 +918,37 @@ public class MainActivity extends Activity {
             updateFlipButton();
             toast(flipView ? "Camera view flipped (mirror)" : "Camera view raw");
         });
-        buttons.addView(flipButton);
-        bottomRow.addView(buttons);
+        Button laneCalibButton = makeButton("Lane calib.", false);
+        laneCalibButton.setOnClickListener(v -> {
+            if (bottomRowView != null) bottomRowView.setVisibility(View.GONE);
+            if (settingsButton != null) settingsButton.setVisibility(View.GONE);
+            if (topBarView != null) topBarView.setVisibility(View.GONE);
+            if (lanePanelView != null) lanePanelView.setVisibility(View.VISIBLE);
+            if (overlayView != null) overlayView.setRulerOn(true);
+            startLaneTapCalibration();
+        });
+        addSettingButton(colA, laneCalibButton);
+
+        addSettingButton(colB, soundButton);
+        addSettingButton(colB, testSoundButton);
+        addSettingButton(colB, debugButton);
+        addSettingButton(colB, restartButton);
+        addSettingButton(colB, resetCalibButton);
+
+        LinearLayout.LayoutParams colLpA = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        colLpA.rightMargin = dp(6);
+        buttonsGrid.addView(colA, colLpA);
+        buttonsGrid.addView(colB, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFillViewport(false);
+        scroll.addView(buttonsGrid, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        buttonsScroll = scroll;
+        bottomRow.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
@@ -927,8 +967,8 @@ public class MainActivity extends Activity {
         laneTitle.setTextSize(16);
         laneTitle.setTypeface(Typeface.DEFAULT_BOLD);
         lanePanel.addView(laneTitle);
-        TextView laneSub = new TextView(this);
-        laneSub.setText("Adjust detector priors when auto-detection struggles on this camera/road. Auto learning continues in the background.");
+        laneSub = new TextView(this);
+        laneSub.setText(CALIB_INTRO);
         laneSub.setTextColor(COLOR_MUTED);
         laneSub.setTextSize(11);
         lanePanel.addView(laneSub);
@@ -937,14 +977,14 @@ public class MainActivity extends Activity {
         widthVal = new TextView(this);
         sensVal = new TextView(this);
         lanePanel.addView(stepperRow("Horizon", horizVal,
-                () -> { manHadj = Math.max(-32f, manHadj - 4f); applyManualLane(); },
-                () -> { manHadj = Math.min(32f, manHadj + 4f); applyManualLane(); }));
+                () -> { manHadj = Math.max(-40f, manHadj - 4f); applyManualLane(); },
+                () -> { manHadj = Math.min(40f, manHadj + 4f); applyManualLane(); }));
         lanePanel.addView(stepperRow("Center shift", biasVal,
-                () -> { manBadj = Math.max(-60f, manBadj - 4f); applyManualLane(); },
-                () -> { manBadj = Math.min(60f, manBadj + 4f); applyManualLane(); }));
+                () -> { manBadj = Math.max(-120f, manBadj - 4f); applyManualLane(); },
+                () -> { manBadj = Math.min(120f, manBadj + 4f); applyManualLane(); }));
         lanePanel.addView(stepperRow("Width adj", widthVal,
                 () -> { manWadj = Math.max(-40f, manWadj - 8f); applyManualLane(); },
-                () -> { manWadj = Math.min(80f, manWadj + 8f); applyManualLane(); }));
+                () -> { manWadj = Math.min(240f, manWadj + 8f); applyManualLane(); }));
         lanePanel.addView(stepperRow("Edge thresh.", sensVal,
                 () -> { manSens = Math.max(0.75f, manSens - 0.25f); applyManualLane(); },
                 () -> { manSens = Math.min(2.25f, manSens + 0.25f); applyManualLane(); }));
@@ -952,14 +992,24 @@ public class MainActivity extends Activity {
         laneBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         Button resetManualBtn = makeButton("Reset manual", false);
         resetManualBtn.setOnClickListener(v -> {
-            manHadj = 0; manBadj = 0; manWadj = 0; manSens = 1.5f; applyManualLane();
+            manHadj = 0; manBadj = 0; manWadj = 0; manSens = 1.5f;
+            calibTapCount = 0;
+            calibGuideValid = false;
+            applyManualLane();
+            syncCalibOverlay(CALIB_INTRO);
         });
         Button laneBackBtn = makeButton("Back", true);
         laneBackBtn.setOnClickListener(v -> {
             if (lanePanelView != null) lanePanelView.setVisibility(View.GONE);
             if (bottomRowView != null) bottomRowView.setVisibility(View.VISIBLE);
             if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
-            if (overlayView != null) overlayView.setRulerOn(false);
+            if (topBarView != null) topBarView.setVisibility(settingsOpen ? View.VISIBLE : View.GONE);
+            if (overlayView != null) {
+                overlayView.setRulerOn(false);
+                overlayView.endLaneCalib();
+            }
+            calibTapCount = 0;
+            calibGuideValid = false;
         });
         laneBtnRow.addView(resetManualBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         laneBtnRow.addView(laneBackBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -1015,7 +1065,7 @@ public class MainActivity extends Activity {
         root.addView(settingsButton, gearLp);
 
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> {
-            if (r - l != orr - ol) applyResponsiveLayout(r - l);
+            if (r - l != orr - ol || b - t != ob - ot) applyResponsiveLayout(r - l, b - t);
         });
 
         setContentView(root);
@@ -1073,6 +1123,31 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private void addSettingView(LinearLayout col, View v, boolean margin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (margin) lp.bottomMargin = dp(6);
+        col.addView(v, lp);
+    }
+
+    private void addSettingButton(LinearLayout col, Button b) {
+        addSettingView(col, b, true);
+    }
+
+    private void styleSettingButtons(LinearLayout col, boolean compact) {
+        if (col == null) return;
+        for (int i = 0; i < col.getChildCount(); i++) {
+            View child = col.getChildAt(i);
+            if (!(child instanceof Button)) continue;
+            Button b = (Button) child;
+            b.setMinimumHeight(dp(compact ? 44 : 56));
+            b.setTextSize(compact ? 11 : 12);
+            int hp = dp(compact ? 10 : 14);
+            int vp = dp(compact ? 5 : 10);
+            b.setPadding(hp, vp, hp, vp);
+        }
+    }
+
     /** Show/hide all non-essential chrome (brand, pill, chips, buttons).
      *  Driving view stays clean fullscreen video + ADAS overlays only. */
     private void applyManualLane() {
@@ -1087,6 +1162,111 @@ public class MainActivity extends Activity {
         if (widthVal != null) widthVal.setText(String.format(java.util.Locale.US, "%+d", (int) manWadj));
         if (sensVal != null) sensVal.setText(String.format(java.util.Locale.US, "%.2f", manSens));
         Log.i(TAG, "manual lane h=" + manHadj + " b=" + manBadj + " w=" + manWadj + " s=" + manSens);
+    }
+
+    private void startLaneTapCalibration() {
+        calibTapCount = 0;
+        calibGuideValid = false;
+        if (overlayView != null) overlayView.beginLaneCalib(this::onLaneCalibTap);
+        syncCalibOverlay(CALIB_INTRO);
+    }
+
+    private void syncCalibOverlay(String prompt) {
+        if (laneSub != null) laneSub.setText(prompt);
+        if (overlayView != null) {
+            overlayView.setCalibState(calibTapX, calibTapY, calibTapCount,
+                    calibGuideValid, calibGuideAL, calibGuideBL,
+                    calibGuideAR, calibGuideBR, calibGuideHz, prompt);
+        }
+    }
+
+    private void onLaneCalibTap(float rawX, float rawY) {
+        if (calibTapCount >= 4) {
+            calibTapCount = 0;
+            calibGuideValid = false;
+        }
+        int idx = calibTapCount;
+        calibTapX[idx] = rawX;
+        calibTapY[idx] = rawY;
+        calibTapCount++;
+        if (calibTapCount == 1) {
+            syncCalibOverlay("Point 1 set. Tap the bottom end of the same lane line.");
+        } else if (calibTapCount == 2) {
+            if (Math.abs(calibTapY[1] - calibTapY[0]) < 8f) {
+                calibTapCount = 1;
+                syncCalibOverlay("Points too close vertically. Tap the bottom end of that lane line.");
+                return;
+            }
+            syncCalibOverlay("Line 1 marked. Tap the top and bottom of the other lane line.");
+        } else if (calibTapCount == 3) {
+            syncCalibOverlay("Point 3 set. Tap the bottom end of the other lane line.");
+        } else {
+            if (Math.abs(calibTapY[3] - calibTapY[2]) < 8f) {
+                calibTapCount = 3;
+                syncCalibOverlay("Points too close vertically. Tap the bottom end of the other lane line.");
+                return;
+            }
+            float[] g = computeTappedLaneGeometry();
+            if (g == null) {
+                calibTapCount = 0;
+                calibGuideValid = false;
+                syncCalibOverlay("Those two lines do not form a valid lane. Tap the lane lines again.");
+                return;
+            }
+            applyTappedLane(g);
+            syncCalibOverlay("Lane marked and applied. Tap again to re-mark, fine-tune with steppers, or Back.");
+        }
+    }
+
+    /** Returns {aL,bL,aR,bR,hz,width,rawOff} in detector coordinates, or null. */
+    private float[] computeTappedLaneGeometry() {
+        float x1 = calibTapX[0], y1 = calibTapY[0];
+        float x2 = calibTapX[1], y2 = calibTapY[1];
+        float x3 = calibTapX[2], y3 = calibTapY[2];
+        float x4 = calibTapX[3], y4 = calibTapY[3];
+        float a1 = (x2 - x1) / (y2 - y1);
+        float b1 = x1 - a1 * y1;
+        float a2 = (x4 - x3) / (y4 - y3);
+        float b2 = x3 - a2 * y3;
+        float bottomY = 176f, widthTopY = 100f;
+        float xb1 = a1 * bottomY + b1;
+        float xb2 = a2 * bottomY + b2;
+        float aL, bL, aR, bR;
+        if (xb1 <= xb2) {
+            aL = a1; bL = b1; aR = a2; bR = b2;
+        } else {
+            aL = a2; bL = b2; aR = a1; bR = b1;
+        }
+        float opening = aR - aL;
+        if (opening <= 0.08f || opening > 6f) return null;
+        float hz = (bR - bL) / (aL - aR);
+        if (hz < 25f || hz > 140f) return null;
+        float xLB = aL * bottomY + bL;
+        float xRB = aR * bottomY + bR;
+        float width = xRB - xLB;
+        if (width < 24f || width > 400f) return null;
+        float widthTop = width - opening * (bottomY - widthTopY);
+        if (widthTop < 4f) return null;
+        float rawOff = (xLB + xRB) / 2f - LdwDetector.GW / 2f;
+        return new float[]{aL, bL, aR, bR, hz, width, rawOff};
+    }
+
+    private void applyTappedLane(float[] g) {
+        LdwDetector.Result r = ldw.getResult();
+        calibGuideAL = g[0];
+        calibGuideBL = g[1];
+        calibGuideAR = g[2];
+        calibGuideBR = g[3];
+        calibGuideHz = g[4];
+        calibGuideValid = true;
+        manHadj = clampF(manHadj + (g[4] - r.horizonY), -40f, 40f);
+        manWadj = clampF(g[5] - r.refLaneWidthPx, -40f, 240f);
+        manBadj = clampF(g[6] - r.centerBias, -120f, 120f);
+        applyManualLane();
+    }
+
+    private static float clampF(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
     }
 
     private LinearLayout stepperRow(String label, TextView valueView, Runnable minus, Runnable plus) {
@@ -1141,17 +1321,41 @@ public class MainActivity extends Activity {
     /** Collapse secondary HUD elements in narrow (split-screen) windows so
      *  brand, pill, chips and buttons never overlap. Full layout restored
      *  when the window is wide again. */
-    private void applyResponsiveLayout(int widthPx) {
+    private void applyResponsiveLayout(int widthPx, int heightPx) {
         float density = getResources().getDisplayMetrics().density;
         float wDp = widthPx / Math.max(0.1f, density);
         boolean compact = wDp < 900f;
         if (overlayView != null) overlayView.setCompact(compact);
         if (pillView != null) pillView.setVisibility(compact ? View.GONE : View.VISIBLE);
         if (versionView != null) versionView.setVisibility(compact ? View.GONE : View.VISIBLE);
-        if (buttonsColumn != null) {
-            for (int ci = 0; ci < buttonsColumn.getChildCount(); ci++) {
-                android.view.View child = buttonsColumn.getChildAt(ci);
-                if (child instanceof Button) child.setMinimumHeight(dp(compact ? 48 : 56));
+        styleSettingButtons(buttonsColA, compact);
+        styleSettingButtons(buttonsColB, compact);
+        if (settingsButton != null) {
+            settingsButton.setMinimumHeight(dp(compact ? 44 : 56));
+            settingsButton.setTextSize(compact ? 11 : 12);
+            int hp = dp(compact ? 10 : 14);
+            int vp = dp(compact ? 5 : 10);
+            settingsButton.setPadding(hp, vp, hp, vp);
+        }
+        if (buttonsScroll != null) {
+            int btnH = dp(compact ? 44 : 56);
+            int rows = Math.max(buttonsColA != null ? buttonsColA.getChildCount() : 5,
+                    buttonsColB != null ? buttonsColB.getChildCount() : 5);
+            int desired = dp(20) + rows * (btnH + dp(6));
+            int maxH = Math.max(dp(100), heightPx - dp(138));
+            android.view.ViewGroup.LayoutParams lp = buttonsScroll.getLayoutParams();
+            lp.height = Math.min(desired, maxH);
+            buttonsScroll.setLayoutParams(lp);
+        }
+        if (chipsRowView != null) {
+            // On very narrow panes keep the chips out of the control grid's way.
+            chipsRowView.setVisibility(wDp < 440f ? View.GONE : View.VISIBLE);
+        }
+        if (lanePanelView != null) {
+            android.view.ViewGroup.LayoutParams lp = lanePanelView.getLayoutParams();
+            if (lp instanceof FrameLayout.LayoutParams) {
+                lp.width = Math.min(dp(300), Math.max(dp(200), widthPx - dp(28)));
+                lanePanelView.setLayoutParams(lp);
             }
         }
         if (cameraStateView != null) cameraStateView.setVisibility(compact ? View.GONE : View.VISIBLE);

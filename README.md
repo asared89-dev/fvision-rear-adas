@@ -33,10 +33,15 @@ video stream. No TF card, dongle license, or network needed at runtime.
   edge-strength noise gate, horizon prior). Tolerates **dashed lane lines**
   (including alternating left/right dash phases), shoulder/vegetation clutter,
   brief occlusions and sudden lane shifts, with **auto-calibration** (horizon
-  row, lane width, camera mounting bias learned online) plus a **manual
+  row, lane width, camera mounting bias learned online). The scan trapezoid
+  reaches near the horizon and accepts wide lanes (up to 360 px, with wider
+  search gates and off-frame bottom edges), plus a **manual
   calibration panel** with ruler guide (Horizon / Center shift / Width adj /
-  Edge thresh.). Only solid detected lane boundaries are drawn — the old dashed
-  guide trapezoid was removed.
+  Edge thresh.). Tap-to-mark setup lets you tap the top and bottom of both
+  lane lines directly on the video: numbered markers, dashed guide lines and
+  the guide horizon show the result, and the lane geometry is applied to the
+  manual controls automatically. Only solid detected lane boundaries are drawn
+  — the old dashed guide trapezoid was removed.
 - **Online-learning LaneAi** — a tiny pure-Java neural net (8→8→1) that
   self-trains on lane-edge candidates every frame and persists across drives.
 - **Object detection** — bundled quantized COCO SSD MobileNetV1 (TFLite 2.14,
@@ -49,8 +54,9 @@ video stream. No TF card, dongle license, or network needed at runtime.
   (GPU shader flip) so screen-left matches vehicle-left; boxes/lane/ruler map
   into the same letterboxed video rect in split-screen.
 - **Clean driving UI** — fullscreen video + overlays only; all controls hide
-  under a single **Settings** button. Responsive compact layout for
-  side-by-side use with the navigation app.
+  under a single **Settings** button. Settings controls use a compact
+  two-column grid inside a height-bounded scroll view for small split-screen
+  panes, so chips and buttons no longer crowd or overlap the top chrome.
 - **Visual alerts only (finalized):** banner + chip + box highlighting.
   Sound was removed after extensive testing showed this ROM pauses FM radio
   for any external playback regardless of stream/focus.

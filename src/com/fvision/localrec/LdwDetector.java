@@ -23,14 +23,22 @@ public class LdwDetector {
     public static final int GW = 320;
     public static final int GH = 180;
 
-    private static final int ROI_TOP = 100;
+    private static final int ROI_TOP = 92;
     /** Band centre rows (y) used to sample lane edge columns. More, thinner
-     *  bands resolve dashed lines and give stable per-side line fits. */
-    private static final int[] BANDS = {110, 119, 128, 137, 146, 155, 164, 172};
+     *  bands resolve dashed lines and give stable per-side line fits. The
+     *  column reaches closer to the horizon so the detected lane area covers
+     *  the full visible lane, not only its lower half. */
+    private static final int[] BANDS = {100, 110, 120, 130, 140, 150, 160, 170};
     private static final int BAND_HALF = 3;
     private static final int BAND_ROWS = 2 * BAND_HALF + 1;
     private static final float BOTTOM_Y = 176f;
-    private static final float WIDTH_TOP_Y = 110f;
+    private static final float WIDTH_TOP_Y = 100f;
+    /** Lane-width acceptance / calibration range. Wide lanes (close camera or
+     *  broad highway lanes) need room beyond the old 300 px cap. */
+    private static final float MIN_LANE_WIDTH = 44f;
+    private static final float MAX_LANE_WIDTH = 360f;
+    /** Allow a fitted bottom edge to leave the frame a little on wide lanes. */
+    private static final float MAX_LANE_EDGE_OVERHANG = 64f;
 
     private static final int CALIB_MIN = 24;     // frames for initial calibration (~1-2 s)
     private static final int CALIB_WINDOW = 120; // rolling window of valid samples
@@ -217,7 +225,7 @@ public class LdwDetector {
                 nq[i] = Float.parseFloat(q[3]);
             }
             horizonY = clamp(nh, 45f, 112f);
-            refLaneWidth = clamp(nw, 60f, 300f);
+            refLaneWidth = clamp(nw, MIN_LANE_WIDTH, MAX_LANE_WIDTH);
             centerBias = clamp(nb, -0.35f * refLaneWidth, 0.35f * refLaneWidth);
             calibConfidence = clamp(nc, 0f, 1f);
             calibrated = ncal && ncount >= CALIB_MIN;
@@ -243,7 +251,8 @@ public class LdwDetector {
         double sum = 0;
         int cnt = 0;
         for (int y = ROI_TOP + 1; y < GH - 1; y++) {
-            int halfW = 85 + (y - ROI_TOP) * 75 / 79; // 85 at ROI top -> full width at bottom
+            // Wider trapezoid: 110 px half-width at ROI top -> full width at bottom.
+            int halfW = 110 + (y - ROI_TOP) * 49 / (GH - 2 - ROI_TOP);
             int x0 = Math.max(1, 160 - halfW);
             int x1 = Math.min(GW - 2, 160 + halfW);
             for (int x = x0; x <= x1; x++) {
@@ -293,7 +302,7 @@ public class LdwDetector {
         double mean = sum / cnt;
         double var = 0;
         for (int y = ROI_TOP + 1; y < GH - 1; y += 3) {
-            int halfW = 85 + (y - ROI_TOP) * 75 / 79;
+            int halfW = 110 + (y - ROI_TOP) * 49 / (GH - 2 - ROI_TOP);
             int x0 = Math.max(1, 160 - halfW);
             int x1 = Math.min(GW - 2, 160 + halfW);
             for (int x = x0; x <= x1; x += 3) {
@@ -373,14 +382,14 @@ public class LdwDetector {
             // perspective prior (vanishing point + lane centre bias + width).
             if (bandPred) {
                 selectBand(bi, nCand, predL, predR,
-                        clamp(0.18f * lastFitWidth + 8f, 14f, 44f));
+                        clamp(0.22f * lastFitWidth + 10f, 16f, 64f));
             } else {
                 float hzRef = calibrated ? horizonY : 88f + manualHorizonAdj;
                 float tY = clamp((yC - hzRef) / Math.max(12f, BOTTOM_Y - hzRef), 0.08f, 1.15f);
                 float expC = 160f + (centerBias + manualBiasAdj) * tY;
-                float halfW = 0.5f * refLaneWidth * tY;
+                float halfW = expectedHalfWidth(tY);
                 selectBand(bi, nCand, expC - halfW, expC + halfW,
-                        clamp(0.55f * halfW + 16f, 20f, 65f));
+                        initialSearchGate(halfW));
             }
         }
 
@@ -402,9 +411,9 @@ public class LdwDetector {
                 int yC = BANDS[bi];
                 float tY = clamp((yC - hzRef) / Math.max(12f, BOTTOM_Y - hzRef), 0.08f, 1.15f);
                 float expC = 160f + (centerBias + manualBiasAdj) * tY;
-                float halfW = 0.5f * refLaneWidth * tY;
+                float halfW = expectedHalfWidth(tY);
                 selectBand(bi, nCand, expC - halfW, expC + halfW,
-                        clamp(0.55f * halfW + 16f, 20f, 65f));
+                        initialSearchGate(halfW));
             }
             fitL = fitLineRobust(fitLX, fitLW, BANDS);
             fitR = fitLineRobust(fitRX, fitRW, BANDS);
@@ -460,9 +469,10 @@ public class LdwDetector {
             result.diagWidth = width;
             result.diagHz = hz;
             result.diagStage = 1;
-            if (width < Math.max(30f, 60f + manualWidthAdj) || width > 300f + manualWidthAdj
-                    || hz < 35f + manualHorizonAdj || hz > 115f + manualHorizonAdj || widthTop < 12f
-                    || xLB < -20f || xRB > GW + 20f) {
+            if (width < Math.max(24f, MIN_LANE_WIDTH + manualWidthAdj)
+                    || width > MAX_LANE_WIDTH + manualWidthAdj
+                    || hz < 35f + manualHorizonAdj || hz > 115f + manualHorizonAdj || widthTop < 8f
+                    || xLB < -MAX_LANE_EDGE_OVERHANG || xRB > GW + MAX_LANE_EDGE_OVERHANG) {
                 ok = false;
             } else {
                 float rawOff = (xLB + xRB) / 2f - GW / 2f;
@@ -568,6 +578,17 @@ public class LdwDetector {
             // short-lived coasted geometry published by noLane()
         }
         return result;
+    }
+
+    /** Search half-width around an expected lane edge during acquisition.
+     *  Slightly wider than the width prior so wide lanes are still captured. */
+    private static float initialSearchGate(float halfW) {
+        return clamp(0.65f * halfW + 20f, 24f, 96f);
+    }
+
+    private float expectedHalfWidth(float tY) {
+        float w = Math.max(MIN_LANE_WIDTH, refLaneWidth + manualWidthAdj);
+        return 0.5f * w * tY;
     }
 
     /** Chooses the left and right lane-edge candidate for one band near the
@@ -902,7 +923,7 @@ public class LdwDetector {
             float mW = median(b);
             float mOff = median(c);
             horizonY = clamp(mHz, 45f, 112f);
-            refLaneWidth = clamp(mW, 60f, 300f);
+            refLaneWidth = clamp(mW, MIN_LANE_WIDTH, MAX_LANE_WIDTH);
             centerBias = clamp(mOff, -0.35f * refLaneWidth, 0.35f * refLaneWidth);
             calibrated = true;
         }

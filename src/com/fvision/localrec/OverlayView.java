@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.view.MotionEvent;
 import android.view.View;
 
 /**
@@ -40,8 +41,23 @@ public class OverlayView extends View {
     private final Paint bannerText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rulerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rulerText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint calibPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint calibFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint calibText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path lanePath = new Path();
     private final RectF tmpRect = new RectF();
+
+    /** Tap-to-mark manual lane calibration state (raw GW/GH coordinates). */
+    public interface LaneCalibTapListener {
+        void onLaneCalibTap(float rawX, float rawY);
+    }
+    private boolean calibMode = false;
+    private LaneCalibTapListener calibTapListener;
+    private int calibPtCount = 0;
+    private final float[] calibPts = new float[8]; // x,y pairs, raw detector coords
+    private boolean calibGuideValid = false;
+    private float calibAL, calibBL, calibAR, calibBR, calibHz;
+    private String calibPrompt = "";
 
     private volatile boolean adasOn = true;
     private volatile boolean ldwOn = true;
@@ -105,6 +121,13 @@ public class OverlayView extends View {
         rulerText.setColor(0xCCFFFFFF);
         rulerText.setTypeface(Typeface.DEFAULT_BOLD);
         rulerText.setTextAlign(Paint.Align.CENTER);
+
+        calibPaint.setStyle(Paint.Style.STROKE);
+        calibPaint.setStrokeCap(Paint.Cap.ROUND);
+        calibFill.setStyle(Paint.Style.FILL);
+        calibText.setColor(0xFFFFFFFF);
+        calibText.setTypeface(Typeface.DEFAULT_BOLD);
+        calibText.setTextAlign(Paint.Align.CENTER);
     }
 
     public void setAdasOn(boolean on) {
@@ -132,6 +155,59 @@ public class OverlayView extends View {
         invalidate();
     }
 
+    /** Enter tap-to-mark lane calibration mode: taps are reported in raw
+     *  detector coordinates so the caller can derive lane geometry. */
+    public void beginLaneCalib(LaneCalibTapListener listener) {
+        calibMode = true;
+        calibTapListener = listener;
+        calibPtCount = 0;
+        calibGuideValid = false;
+        calibPrompt = "";
+        invalidate();
+    }
+
+    public void endLaneCalib() {
+        calibMode = false;
+        calibTapListener = null;
+        calibPtCount = 0;
+        calibGuideValid = false;
+        calibPrompt = "";
+        invalidate();
+    }
+
+    public void setCalibState(float[] xs, float[] ys, int count,
+                              boolean guideValid, float aL, float bL, float aR,
+                              float bR, float hz, String prompt) {
+        calibPtCount = Math.max(0, Math.min(4, count));
+        for (int i = 0; i < calibPtCount; i++) {
+            calibPts[i * 2] = xs[i];
+            calibPts[i * 2 + 1] = ys[i];
+        }
+        calibGuideValid = guideValid;
+        calibAL = aL; calibBL = bL; calibAR = aR; calibBR = bR; calibHz = hz;
+        calibPrompt = prompt == null ? "" : prompt;
+        invalidate();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (!calibMode || calibTapListener == null) return false;
+        if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return true;
+            computeVideoRect(w, h);
+            float px = flipped ? w - event.getX() : event.getX();
+            float nx = (px - vidOX) / Math.max(1f, vidW);
+            float ny = (event.getY() - vidOY) / Math.max(1f, vidH);
+            if (nx >= 0f && nx <= 1f && ny >= 0f && ny <= 1f) {
+                float rx = Math.max(0f, Math.min(LdwDetector.GW - 1f, nx * LdwDetector.GW));
+                float ry = Math.max(0f, Math.min(LdwDetector.GH - 1f, ny * LdwDetector.GH));
+                calibTapListener.onLaneCalibTap(rx, ry);
+            }
+        }
+        return true;
+    }
+
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
     }
@@ -146,6 +222,8 @@ public class OverlayView extends View {
         long now = System.currentTimeMillis();
         LdwDetector.Result r = ldw.getResult();
         computeVideoRect(w, h);
+
+        if (calibMode || calibGuideValid) drawLaneCalib(canvas, w, h);
 
         if (!adasOn) return;
 
@@ -350,6 +428,106 @@ public class OverlayView extends View {
         canvas.drawText("W " + Math.round(r.refLaneWidthPx + r.manualWidthAdj),
                 (x1 + x2) / 2f, barY + dp(18), rulerText);
         rulerText.setColor(0xCCFFFFFF);
+    }
+
+    private float mapRawX(float rawX) {
+        return mapNormX(rawX / (float) LdwDetector.GW);
+    }
+    private float mapRawY(float rawY) {
+        return mapNormY(rawY / (float) LdwDetector.GH);
+    }
+
+    /** Visual indicator for tap-to-mark lane calibration: numbered points,
+     *  connecting marked lines and the resulting lane guide + horizon. */
+    private void drawLaneCalib(Canvas canvas, int w, int h) {
+        float bottomY = mapRawY(176f);
+        if (calibGuideValid) {
+            float hzRaw = Math.max(24f, Math.min(140f, calibHz));
+            float topY = mapRawY(hzRaw);
+            float lB = mapRawX(calibAL * 176f + calibBL);
+            float rB = mapRawX(calibAR * 176f + calibBR);
+            float lT = mapRawX(calibAL * hzRaw + calibBL);
+            float rT = mapRawX(calibAR * hzRaw + calibBR);
+
+            lanePath.reset();
+            lanePath.moveTo(lB, bottomY);
+            lanePath.lineTo(lT, topY);
+            lanePath.lineTo(rT, topY);
+            lanePath.lineTo(rB, bottomY);
+            lanePath.close();
+            calibFill.setColor(0x224CC9FF);
+            canvas.drawPath(lanePath, calibFill);
+
+            calibPaint.setPathEffect(new DashPathEffect(new float[]{dp(9), dp(6)}, 0));
+            calibPaint.setStrokeWidth(dp(2.5f));
+            calibPaint.setColor(0xFF4CC9FF);
+            canvas.drawLine(lB, bottomY, lT, topY, calibPaint);
+            canvas.drawLine(rB, bottomY, rT, topY, calibPaint);
+            calibPaint.setPathEffect(null);
+
+            // Guide horizon tick across the marked lane.
+            float hx1 = Math.min(lT, rT) - dp(18);
+            float hx2 = Math.max(lT, rT) + dp(18);
+            calibPaint.setColor(0xCC4CC9FF);
+            calibPaint.setStrokeWidth(dp(2f));
+            canvas.drawLine(hx1, topY, hx2, topY, calibPaint);
+        }
+
+        // Connecting segment between a completed pair (points 1-2 / 3-4).
+        for (int pair = 0; pair < 2; pair++) {
+            int i0 = pair * 2, i1 = i0 + 1;
+            if (calibPtCount <= i1) continue;
+            float x0 = mapRawX(calibPts[i0 * 2]), y0 = mapRawY(calibPts[i0 * 2 + 1]);
+            float x1 = mapRawX(calibPts[i1 * 2]), y1 = mapRawY(calibPts[i1 * 2 + 1]);
+            calibPaint.setPathEffect(new DashPathEffect(new float[]{dp(5), dp(4)}, 0));
+            calibPaint.setStrokeWidth(dp(2f));
+            calibPaint.setColor(pair == 0 ? 0xCCFFB020 : 0xCC4CC9FF);
+            canvas.drawLine(x0, y0, x1, y1, calibPaint);
+            calibPaint.setPathEffect(null);
+        }
+
+        // Numbered tap markers.
+        calibText.setTextSize(dp(10));
+        for (int i = 0; i < calibPtCount; i++) {
+            float px = mapRawX(calibPts[i * 2]);
+            float py = mapRawY(calibPts[i * 2 + 1]);
+            int color = i < 2 ? 0xFFFFB020 : 0xFF4CC9FF;
+            calibFill.setColor(0xCC0A0E14);
+            canvas.drawCircle(px, py, dp(11), calibFill);
+            calibPaint.setStrokeWidth(dp(2.5f));
+            calibPaint.setColor(color);
+            canvas.drawCircle(px, py, dp(11), calibPaint);
+            canvas.drawLine(px - dp(16), py, px + dp(16), py, calibPaint);
+            canvas.drawLine(px, py - dp(16), px, py + dp(16), calibPaint);
+            calibText.setColor(0xFFFFFFFF);
+            canvas.drawText(String.valueOf(i + 1), px, py + dp(3.5f), calibText);
+        }
+
+        // Instruction pill at the top of the video (top bar hidden in calib mode).
+        if (calibPrompt != null && !calibPrompt.isEmpty()) {
+            calibText.setTextSize(dp(12));
+            float tw = calibText.measureText(calibPrompt);
+            float padX = dp(14), padY = dp(8);
+            float maxTw = w - dp(24) - padX * 2;
+            if (tw > maxTw && maxTw > 0) {
+                calibText.setTextSize(calibText.getTextSize() * maxTw / tw);
+                tw = calibText.measureText(calibPrompt);
+            }
+            float left = (w - tw) / 2f - padX;
+            float right = (w + tw) / 2f + padX;
+            float top = Math.max(dp(8), vidOY + dp(8));
+            float bottom = top + calibText.getTextSize() + padY * 2;
+            calibFill.setColor(0xE60A0E14);
+            tmpRect.set(left, top, right, bottom);
+            canvas.drawRoundRect(tmpRect, dp(10), dp(10), calibFill);
+            calibPaint.setStyle(Paint.Style.STROKE);
+            calibPaint.setStrokeWidth(dp(1.5f));
+            calibPaint.setColor(0xCC4CC9FF);
+            canvas.drawRoundRect(tmpRect, dp(10), dp(10), calibPaint);
+            calibPaint.setStyle(Paint.Style.STROKE);
+            calibText.setColor(0xFFEAF7FF);
+            canvas.drawText(calibPrompt, w / 2f, bottom - padY - dp(2), calibText);
+        }
     }
 
     // Letterboxed video rect (matches FlippedYuvView fit viewport): in
