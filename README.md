@@ -29,8 +29,11 @@ video stream. No TF card, dongle license, or network needed at runtime.
 - **Cut-in prediction** — lateral-velocity based merge prediction.
 - **Lane departure warning** — from-scratch detector (8 thin Sobel bands,
   independent left/right candidate selection guided by temporal prediction and
-  a calibrated perspective prior, pair-consensus weighted robust line fit,
-  edge-strength noise gate, horizon prior). Tolerates **dashed lane lines**
+  a calibrated perspective prior, robust **quadratic curve fit** with straight
+  fallback, edge-strength noise gate, horizon prior). Supports **curved lane
+  lines** and draws the lane as a filled curved area: **blue** while tracking,
+  **red** when departing/over the lane, and **no lane visual** when no lane
+  is detected. Tolerates **dashed lane lines**
   (including alternating left/right dash phases), shoulder/vegetation clutter,
   brief occlusions and sudden lane shifts, with **auto-calibration** (horizon
   row, lane width, camera mounting bias learned online). The scan trapezoid

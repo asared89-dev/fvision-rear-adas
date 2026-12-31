@@ -17,8 +17,12 @@ import android.view.View;
  * stays in sync with every processed frame.
  */
 public class OverlayView extends View {
-    private static final int COLOR_LANE = 0xFF66E3A4;
-    private static final int COLOR_LANE_WARN = 0xFFFFB020;
+    private static final int COLOR_LANE = 0xFF4CC9FF;
+    private static final int COLOR_LANE_WARN = 0xFFFF4D4F;
+    private static final int COLOR_LANE_FILL = 0x554CC9FF;
+    private static final int COLOR_LANE_WARN_FILL = 0x66FF4D4F;
+    private static final int COLOR_LANE_GLOW = 0x554CC9FF;
+    private static final int COLOR_LANE_WARN_GLOW = 0x66FF4D4F;
     private static final int COLOR_BOX = 0xFF4CC9FF;
     private static final int COLOR_BOX_REAR = 0xFFFF4D4F;
     private static final int COLOR_BOX_OVERTAKE = 0xFFFFB020;
@@ -229,38 +233,39 @@ public class OverlayView extends View {
 
         // --- lane overlay -------------------------------------------------
         if (ldwOn && r.laneFound) {
-            float bottomY = vidOY + vidH * 0.985f;
-            // Top of the lane lines follows the auto-calibrated horizon row.
-            float topY = Math.max(vidOY + vidH * 0.20f, Math.min(vidOY + vidH * 0.62f,
-                    vidOY + (r.horizonY / (float) LdwDetector.GH) * vidH));
-            float lB = mapNormX(r.leftBottomX / (float) LdwDetector.GW);
-            float rB = mapNormX(r.rightBottomX / (float) LdwDetector.GW);
-            float lT = mapNormX(r.leftTopX / (float) LdwDetector.GW);
-            float rT = mapNormX(r.rightTopX / (float) LdwDetector.GW);
-
+            float rawBottom = LdwDetector.GH * 0.985f;
+            // Top of the lane area follows the calibrated horizon row.
+            float rawTop = Math.max(LdwDetector.GH * 0.20f, Math.min(LdwDetector.GH * 0.62f, r.horizonY));
             boolean warn = r.warning || now < ldwHoldUntil;
             int laneColor = warn ? COLOR_LANE_WARN : COLOR_LANE;
 
-            // subtle fill between the lines
+            // Curved filled lane area: blue when tracking normally, red when
+            // departing/crossing the lane. Hidden when laneFound == false.
             lanePath.reset();
-            lanePath.moveTo(lB, bottomY);
-            lanePath.lineTo(lT, topY);
-            lanePath.lineTo(rT, topY);
-            lanePath.lineTo(rB, bottomY);
+            appendCurve(lanePath, r.leftC2, r.leftC1, r.leftC0, rawTop, rawBottom, true);
+            appendCurve(lanePath, r.rightC2, r.rightC1, r.rightC0, rawTop, rawBottom, false);
             lanePath.close();
-            laneFill.setColor(warn ? 0x1AFFB020 : 0x1466E3A4);
+            laneFill.setColor(warn ? COLOR_LANE_WARN_FILL : COLOR_LANE_FILL);
             canvas.drawPath(lanePath, laneFill);
 
-            laneGlow.setColor(warn ? 0x44FFB020 : 0x3366E3A4);
+            laneGlow.setColor(warn ? COLOR_LANE_WARN_GLOW : COLOR_LANE_GLOW);
             laneGlow.setStrokeWidth(dp(12));
             lanePaint.setColor(laneColor);
             lanePaint.setStrokeWidth(dp(3.5f));
-            canvas.drawLine(lB, bottomY, lT, topY, laneGlow);
-            canvas.drawLine(rB, bottomY, rT, topY, laneGlow);
-            canvas.drawLine(lB, bottomY, lT, topY, lanePaint);
-            canvas.drawLine(rB, bottomY, rT, topY, lanePaint);
+
+            lanePath.reset();
+            appendCurve(lanePath, r.leftC2, r.leftC1, r.leftC0, rawTop, rawBottom, true);
+            canvas.drawPath(lanePath, laneGlow);
+            canvas.drawPath(lanePath, lanePaint);
+            lanePath.reset();
+            appendCurve(lanePath, r.rightC2, r.rightC1, r.rightC0, rawTop, rawBottom, true);
+            canvas.drawPath(lanePath, laneGlow);
+            canvas.drawPath(lanePath, lanePaint);
 
             // lane center tick at the bottom
+            float lB = mapRawX(LdwDetector.qEval(r.leftC2, r.leftC1, r.leftC0, rawBottom));
+            float rB = mapRawX(LdwDetector.qEval(r.rightC2, r.rightC1, r.rightC0, rawBottom));
+            float bottomY = mapRawY(rawBottom);
             float cx = (lB + rB) / 2f;
             lanePaint.setStrokeWidth(dp(2));
             canvas.drawLine(cx - dp(10), bottomY - dp(6), cx + dp(10), bottomY - dp(6), lanePaint);
@@ -367,7 +372,7 @@ public class OverlayView extends View {
             drawBanner(canvas, w, h, text, COLOR_BANNER, 0xFF1A1200);
         } else if (ldwOn && now < ldwHoldUntil) {
             String text = ldwSide < 0 ? "\u25C0 LANE DEPARTURE" : "LANE DEPARTURE \u25B6";
-            drawBanner(canvas, w, h, text, COLOR_BANNER, 0xFF1A1200);
+            drawBanner(canvas, w, h, text, COLOR_BANNER_DANGER, 0xFF2A0000);
         }
     }
 
@@ -435,6 +440,22 @@ public class OverlayView extends View {
     }
     private float mapRawY(float rawY) {
         return mapNormY(rawY / (float) LdwDetector.GH);
+    }
+
+    /** Append a sampled quadratic lane curve to a path. If forward is true it
+     *  runs top->bottom, otherwise bottom->top (for filled polygon closing). */
+    private void appendCurve(Path path, float q2, float q1, float q0,
+                             float rawTop, float rawBottom, boolean forward) {
+        final int n = 24;
+        for (int i = 0; i <= n; i++) {
+            int k = forward ? i : (n - i);
+            float t = k / (float) n;
+            float yRaw = rawTop + (rawBottom - rawTop) * t;
+            float xRaw = LdwDetector.qEval(q2, q1, q0, yRaw);
+            float x = mapRawX(xRaw);
+            float y = mapRawY(yRaw);
+            if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+        }
     }
 
     /** Visual indicator for tap-to-mark lane calibration: numbered points,

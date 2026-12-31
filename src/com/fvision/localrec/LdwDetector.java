@@ -33,6 +33,9 @@ public class LdwDetector {
     private static final int BAND_ROWS = 2 * BAND_HALF + 1;
     private static final float BOTTOM_Y = 176f;
     private static final float WIDTH_TOP_Y = 100f;
+    /** Rows are centred on this y for quadratic lane curves x = q2*u^2 + q1*u + q0
+     *  (u = y - Y_CENTER), keeping coefficients numerically small and stable. */
+    private static final float Y_CENTER = 136f;
     /** Lane-width acceptance / calibration range. Wide lanes (close camera or
      *  broad highway lanes) need room beyond the old 300 px cap. */
     private static final float MIN_LANE_WIDTH = 44f;
@@ -58,6 +61,11 @@ public class LdwDetector {
         public volatile float rightBottomX = 0f;
         public volatile float leftTopX = 0f;
         public volatile float rightTopX = 0f;
+        /** Quadratic lane curves in raw GW/GH coords: x = q2*u^2 + q1*u + q0,
+         *  u = y - 136. Used by the HUD to draw curved filled lane areas. */
+        public volatile float leftC2 = 0f, leftC1 = 0f, leftC0 = 0f;
+        public volatile float rightC2 = 0f, rightC1 = 0f, rightC0 = 0f;
+        public volatile boolean laneCurved = false;
         // Auto-calibration state.
         public volatile boolean calibrated = false;
         public volatile float calibProgress = 0f;  // 0..1 sample progress
@@ -98,7 +106,8 @@ public class LdwDetector {
     private boolean hasSmoothed = false;
     // Last confident lane-line fit, used to keep the AI learning on frames
     // where the geometric fit temporarily fails (curves, occlusion).
-    private float lastAL = 0f, lastBL = 0f, lastAR = 0f, lastBR = 0f;
+    private float lastL2 = 0f, lastL1 = 0f, lastL0 = 0f;
+    private float lastR2 = 0f, lastR1 = 0f, lastR0 = 0f;
     private boolean hasLastFit = false;
     private float lastFitWidth = 0f;
     private float lastFitTopY = 88f;
@@ -357,8 +366,8 @@ public class LdwDetector {
             float predL = 0f, predR = 0f;
             boolean bandPred = false;
             if (havePred) {
-                predL = lastAL * yC + lastBL;
-                predR = lastAR * yC + lastBR;
+                predL = qEval(lastL2, lastL1, lastL0, yC);
+                predR = qEval(lastR2, lastR1, lastR0, yC);
                 if (predR - predL > 16f) bandPred = true;
             }
             for (int k = 0; k < nCand; k++) {
@@ -393,9 +402,9 @@ public class LdwDetector {
             }
         }
 
-        // --- 4) robust line fit (pair consensus + outlier rejection) --------
-        float[] fitL = fitLineRobust(fitLX, fitLW, BANDS);
-        float[] fitR = fitLineRobust(fitRX, fitRW, BANDS);
+        // --- 4) robust curved fit (quadratic, with straight fallback) --------
+        float[] fitL = fitLaneBoundary(fitLX, fitLW, BANDS);
+        float[] fitR = fitLaneBoundary(fitRX, fitRW, BANDS);
         boolean ok = fitL != null && fitR != null;
         if (!ok && havePred) {
             // The temporal prediction may be stale after an abrupt lane shift:
@@ -415,38 +424,44 @@ public class LdwDetector {
                 selectBand(bi, nCand, expC - halfW, expC + halfW,
                         initialSearchGate(halfW));
             }
-            fitL = fitLineRobust(fitLX, fitLW, BANDS);
-            fitR = fitLineRobust(fitRX, fitRW, BANDS);
+            fitL = fitLaneBoundary(fitLX, fitLW, BANDS);
+            fitR = fitLaneBoundary(fitRX, fitRW, BANDS);
             ok = fitL != null && fitR != null;
         }
-        int inlL = ok ? countInliers(fitLX, BANDS, fitL[0], fitL[1]) : 0;
-        int inlR = ok ? countInliers(fitRX, BANDS, fitR[0], fitR[1]) : 0;
+        int inlL = ok ? countCurveInliers(fitLX, BANDS, fitL[0], fitL[1], fitL[2]) : 0;
+        int inlR = ok ? countCurveInliers(fitRX, BANDS, fitR[0], fitR[1], fitR[2]) : 0;
         result.diagBands = inlL + inlR;
         if (!ok) { result.diagStage = 0; result.diagWidth = 0; result.diagHz = -1; }
-        float aL = 0, bL = 0, aR = 0, bR = 0;
+        float l2 = 0, l1 = 0, l0 = 0, r2 = 0, r1 = 0, r0 = 0;
         if (ok) {
-            aL = fitL[0]; bL = fitL[1];
-            aR = fitR[0]; bR = fitR[1];
-            // Lane lines must diverge toward the bottom of the image. Individual
-            // slopes can be near-vertical when the car sits far off the lane centre,
-            // so validate on the opening angle between the two lines instead.
-            float opening = aR - aL;
-            ok = opening > 0.12f && opening < 6f;
+            l2 = fitL[0]; l1 = fitL[1]; l0 = fitL[2];
+            r2 = fitR[0]; r1 = fitR[1]; r0 = fitR[2];
+            // Lane boundaries must still open outward near the bottom. Use the
+            // local slope of each curve at BOTTOM_Y instead of a straight slope.
+            float opening = qSlope(r2, r1, r0, BOTTOM_Y) - qSlope(l2, l1, l0, BOTTOM_Y);
+            ok = opening > 0.08f && opening < 8f;
         }
         // Gentle temporal smoothing when the new fit is consistent with the
         // previous one: stabilises sparse/dashed frames without lagging a lane
         // change (large jumps bypass smoothing).
         if (ok && havePred) {
-            float xLB0 = aL * BOTTOM_Y + bL, xRB0 = aR * BOTTOM_Y + bR;
-            float pLB = lastAL * BOTTOM_Y + lastBL, pRB = lastAR * BOTTOM_Y + lastBR;
+            float xLB0 = qEval(l2, l1, l0, BOTTOM_Y), xRB0 = qEval(r2, r1, r0, BOTTOM_Y);
+            float pLB = qEval(lastL2, lastL1, lastL0, BOTTOM_Y);
+            float pRB = qEval(lastR2, lastR1, lastR0, BOTTOM_Y);
             float tol = Math.max(18f, 0.22f * lastFitWidth);
             if (Math.abs(xLB0 - pLB) <= tol && Math.abs(xRB0 - pRB) <= tol) {
-                float saL = 0.65f * aL + 0.35f * lastAL;
-                float sbL = 0.65f * bL + 0.35f * lastBL;
-                float saR = 0.65f * aR + 0.35f * lastAR;
-                float sbR = 0.65f * bR + 0.35f * lastBR;
-                float op2 = saR - saL;
-                if (op2 > 0.12f && op2 < 6f) { aL = saL; bL = sbL; aR = saR; bR = sbR; }
+                float sl2 = 0.65f * l2 + 0.35f * lastL2;
+                float sl1 = 0.65f * l1 + 0.35f * lastL1;
+                float sl0 = 0.65f * l0 + 0.35f * lastL0;
+                float sr2 = 0.65f * r2 + 0.35f * lastR2;
+                float sr1 = 0.65f * r1 + 0.35f * lastR1;
+                float sr0 = 0.65f * r0 + 0.35f * lastR0;
+                float op2 = qSlope(sr2, sr1, sr0, BOTTOM_Y)
+                        - qSlope(sl2, sl1, sl0, BOTTOM_Y);
+                if (op2 > 0.08f && op2 < 8f) {
+                    l2 = sl2; l1 = sl1; l0 = sl0;
+                    r2 = sr2; r1 = sr1; r0 = sr0;
+                }
             }
         }
 
@@ -460,18 +475,20 @@ public class LdwDetector {
         result.refLaneWidthPx = refLaneWidth;
 
         if (ok) {
-            float xLB = aL * BOTTOM_Y + bL;
-            float xRB = aR * BOTTOM_Y + bR;
+            float xLB = qEval(l2, l1, l0, BOTTOM_Y);
+            float xRB = qEval(r2, r1, r0, BOTTOM_Y);
             float width = xRB - xLB;
-            float hz = (bR - bL) / (aL - aR);
-            float widthTop = width - (aR - aL) * (BOTTOM_Y - WIDTH_TOP_Y);
+            float hz = curveHorizonY(l2, l1, l0, r2, r1, r0, result.horizonY);
+            float widthTop = qEval(r2, r1, r0, WIDTH_TOP_Y) - qEval(l2, l1, l0, WIDTH_TOP_Y);
+            float widthMid = qEval(r2, r1, r0, Y_CENTER) - qEval(l2, l1, l0, Y_CENTER);
             result.diagBands = inlL + inlR;
             result.diagWidth = width;
-            result.diagHz = hz;
+            result.diagHz = Float.isNaN(hz) ? -1f : hz;
             result.diagStage = 1;
-            if (width < Math.max(24f, MIN_LANE_WIDTH + manualWidthAdj)
+            if (Float.isNaN(hz) || width < Math.max(24f, MIN_LANE_WIDTH + manualWidthAdj)
                     || width > MAX_LANE_WIDTH + manualWidthAdj
-                    || hz < 35f + manualHorizonAdj || hz > 115f + manualHorizonAdj || widthTop < 8f
+                    || hz < 35f + manualHorizonAdj || hz > 115f + manualHorizonAdj
+                    || widthTop < 8f || widthMid < 8f
                     || xLB < -MAX_LANE_EDGE_OVERHANG || xRB > GW + MAX_LANE_EDGE_OVERHANG) {
                 ok = false;
             } else {
@@ -485,7 +502,9 @@ public class LdwDetector {
                     // scene quality: fit support + edge contrast + AI agreement
                     float support = (inlL + inlR) / (2f * BANDS.length);
                     float contrast = (float) Math.max(0f, Math.min(1f, (thr / (mean + 1.0) - 1f) / 2.2f));
-                    lastAL = aL; lastBL = bL; lastAR = aR; lastBR = bR; hasLastFit = true;
+                    lastL2 = l2; lastL1 = l1; lastL0 = l0;
+                    lastR2 = r2; lastR1 = r1; lastR0 = r0;
+                    hasLastFit = true;
                     boolean speedOk = egoSpeedKmh > 8f; // unknown(parked/no-fix) must not collect
                     // Stable-road gate: only learn calibration from sustained,
                     // low-trend fits so a lane change in progress cannot drag
@@ -497,7 +516,7 @@ public class LdwDetector {
                     boolean stableNow = support >= 0.45f && Math.abs(candTrend) <= 55f;
                     stableStreak = stableNow ? stableStreak + 1 : 0;
                     boolean collectOk = horizonOk && speedOk && stableStreak >= 6;
-                    float aiProb = trainAi(lum, aL, bL, aR, bR, speedOk);
+                    float aiProb = trainAi(lum, l2, l1, l0, r2, r1, r0, speedOk);
 
                     if (collectOk) {
                         float hzSample = prior > 0 ? (0.85f * hz + 0.15f * prior) : hz;
@@ -526,11 +545,14 @@ public class LdwDetector {
                     result.offsetPx = smoothedOffset;
                     result.laneWidthPx = width;
                     result.trendPxPerSec = trend;
-                    float topY = Math.max(30f, Math.min(150f, horizonY));
-                    result.leftBottomX = aL * (GH - 2) + bL;
-                    result.rightBottomX = aR * (GH - 2) + bR;
-                    result.leftTopX = aL * topY + bL;
-                    result.rightTopX = aR * topY + bR;
+                    float topY = Math.max(30f, Math.min(150f, horizonY + manualHorizonAdj));
+                    result.leftC2 = l2; result.leftC1 = l1; result.leftC0 = l0;
+                    result.rightC2 = r2; result.rightC1 = r1; result.rightC0 = r0;
+                    result.laneCurved = Math.abs(l2) > 0.0015f || Math.abs(r2) > 0.0015f;
+                    result.leftBottomX = qEval(l2, l1, l0, GH - 2);
+                    result.rightBottomX = qEval(r2, r1, r0, GH - 2);
+                    result.leftTopX = qEval(l2, l1, l0, topY);
+                    result.rightTopX = qEval(r2, r1, r0, topY);
 
                     // --- 6) departure decision ------------------------
                     float offAbs = Math.abs(smoothedOffset);
@@ -631,10 +653,13 @@ public class LdwDetector {
         result.offsetPx = smoothedOffset;
         result.laneWidthPx = lastFitWidth;
         result.trendPxPerSec = 0f;
-        result.leftBottomX = lastAL * (GH - 2) + lastBL;
-        result.rightBottomX = lastAR * (GH - 2) + lastBR;
-        result.leftTopX = lastAL * lastFitTopY + lastBL;
-        result.rightTopX = lastAR * lastFitTopY + lastBR;
+        result.leftC2 = lastL2; result.leftC1 = lastL1; result.leftC0 = lastL0;
+        result.rightC2 = lastR2; result.rightC1 = lastR1; result.rightC0 = lastR0;
+        result.laneCurved = Math.abs(lastL2) > 0.0015f || Math.abs(lastR2) > 0.0015f;
+        result.leftBottomX = qEval(lastL2, lastL1, lastL0, GH - 2);
+        result.rightBottomX = qEval(lastR2, lastR1, lastR0, GH - 2);
+        result.leftTopX = qEval(lastL2, lastL1, lastL0, lastFitTopY);
+        result.rightTopX = qEval(lastR2, lastR1, lastR0, lastFitTopY);
         result.diagStage = 4;
         warnStreak = 0;
         return true;
@@ -727,13 +752,14 @@ public class LdwDetector {
     }
 
     /** Self-supervised update on a confident fit; returns mean AI prob on lane edges. */
-    private float trainAi(int[] lum, float aL, float bL, float aR, float bR, boolean doTrain) {
+    private float trainAi(int[] lum, float l2, float l1, float l0,
+                          float r2, float r1, float r0, boolean doTrain) {
         float probSum = 0f;
         int probN = 0;
         for (int bi = 0; bi < BANDS.length; bi++) {
             int yC = BANDS[bi];
-            int xl = clampInt(Math.round(aL * yC + bL), 6, GW - 7);
-            int xr = clampInt(Math.round(aR * yC + bR), 6, GW - 7);
+            int xl = clampInt(Math.round(qEval(l2, l1, l0, yC)), 6, GW - 7);
+            int xr = clampInt(Math.round(qEval(r2, r1, r0, yC)), 6, GW - 7);
             // positives: lane edge columns predicted by the geometric fit,
             // scored with the ACTUAL histogram feature (no synthetic shortcut).
             float hsL = (histKeep[bi][xl - 1] + histKeep[bi][xl] + histKeep[bi][xl + 1])
@@ -788,8 +814,8 @@ public class LdwDetector {
     private void trainAiFromPredicted(int[] lum, float thr) {
         for (int bi = 0; bi < BANDS.length; bi++) {
             int yC = BANDS[bi];
-            int xl = clampInt(Math.round(lastAL * yC + lastBL), 6, GW - 7);
-            int xr = clampInt(Math.round(lastAR * yC + lastBR), 6, GW - 7);
+            int xl = clampInt(Math.round(qEval(lastL2, lastL1, lastL0, yC)), 6, GW - 7);
+            int xr = clampInt(Math.round(qEval(lastR2, lastR1, lastR0, yC)), 6, GW - 7);
             float hsL = (histKeep[bi][xl - 1] + histKeep[bi][xl] + histKeep[bi][xl + 1])
                     / (2f * BAND_HALF + 1f);
             float hsR = (histKeep[bi][xr - 1] + histKeep[bi][xr] + histKeep[bi][xr + 1])
@@ -815,6 +841,179 @@ public class LdwDetector {
                         negScore / (2f * BAND_HALF + 1f)), 0f);
             }
         }
+    }
+
+    // ---- curved (quadratic) lane boundary fit ------------------------------
+
+    /** x at row y for a centred quadratic lane curve. */
+    public static float qEval(float q2, float q1, float q0, float y) {
+        float u = y - Y_CENTER;
+        return (q2 * u + q1) * u + q0;
+    }
+
+    /** dx/dy at row y for a centred quadratic lane curve. */
+    private static float qSlope(float q2, float q1, float q0, float y) {
+        return 2f * q2 * (y - Y_CENTER) + q1;
+    }
+
+    /** Fits one lane boundary as x = q2*u^2 + q1*u + q0 (robust, quadratic
+     *  preferred; falls back to a straight line when too few bands exist or
+     *  no curved consensus is found). Returns {q2,q1,q0} or null. */
+    private float[] fitLaneBoundary(int[] xs, float[] w, int[] ys) {
+        int valid = 0;
+        for (int i = 0; i < xs.length; i++) if (xs[i] >= 0) valid++;
+        if (valid < 3) return null;
+        if (valid >= 4) {
+            float[] q = fitQuadraticRobust(xs, w, ys);
+            if (q != null) return q;
+        }
+        float[] line = fitLineRobust(xs, w, ys);
+        if (line == null) return null;
+        // x = a*y + b  ->  x = 0*u^2 + a*u + (a*Y_CENTER + b)
+        return new float[]{0f, line[0], line[0] * Y_CENTER + line[1]};
+    }
+
+    /**
+     * Robust weighted quadratic fit with exhaustive 3-point consensus over the
+     * (at most 8) valid bands, then inlier-refit least squares. Requires >= 4
+     * agreeing bands so a single noisy frame cannot invent curvature.
+     */
+    private float[] fitQuadraticRobust(int[] xs, float[] w, int[] ys) {
+        int n = xs.length;
+        boolean found = false;
+        float best2 = 0f, best1 = 0f, best0 = 0f, bestScore = -1e18f;
+        for (int i = 0; i < n; i++) {
+            if (xs[i] < 0) continue;
+            for (int j = i + 1; j < n; j++) {
+                if (xs[j] < 0) continue;
+                for (int k = j + 1; k < n; k++) {
+                    if (xs[k] < 0) continue;
+                    float[] q = quadraticThrough(ys[i], xs[i], ys[j], xs[j], ys[k], xs[k]);
+                    if (q == null) continue;
+                    if (Math.abs(q[0]) > 0.12f) continue; // implausible bend
+                    float wsum = 0f, esum = 0f;
+                    int inl = 0;
+                    for (int m = 0; m < n; m++) {
+                        if (xs[m] < 0) continue;
+                        float r = Math.abs(qEval(q[0], q[1], q[2], ys[m]) - xs[m]);
+                        if (r <= 5.5f) {
+                            float wk = Math.max(0.5f, w[m]);
+                            wsum += wk;
+                            esum += wk * r * r;
+                            inl++;
+                        }
+                    }
+                    if (inl < 4) continue;
+                    float score = wsum - 0.10f * esum;
+                    if (!found || score > bestScore) {
+                        found = true;
+                        bestScore = score;
+                        best2 = q[0]; best1 = q[1]; best0 = q[2];
+                    }
+                }
+            }
+        }
+        if (!found) return null;
+        float q2 = best2, q1 = best1, q0 = best0;
+        for (int iter = 0; iter < 2; iter++) {
+            float[] q = fitQuadraticWeighted(xs, ys, w, q2, q1, q0, iter == 0 ? 6.5f : 5f);
+            if (q != null) { q2 = q[0]; q1 = q[1]; q0 = q[2]; }
+        }
+        if (Math.abs(q2) > 0.12f) return null;
+        if (countCurveInliers(xs, ys, q2, q1, q0) < 4) return null;
+        return new float[]{q2, q1, q0};
+    }
+
+    /** Exact quadratic through three (y,x) samples, in centred u coords. */
+    private static float[] quadraticThrough(float y1, float x1, float y2, float x2,
+                                            float y3, float x3) {
+        double u1 = y1 - Y_CENTER, u2 = y2 - Y_CENTER, u3 = y3 - Y_CENTER;
+        double d1 = (u1 - u2) * (u1 - u3);
+        double d2 = (u2 - u1) * (u2 - u3);
+        double d3 = (u3 - u1) * (u3 - u2);
+        if (Math.abs(d1) < 1e-4 || Math.abs(d2) < 1e-4 || Math.abs(d3) < 1e-4) return null;
+        double q2 = x1 / d1 + x2 / d2 + x3 / d3;
+        double q1 = -(x1 * (u2 + u3) / d1 + x2 * (u1 + u3) / d2 + x3 * (u1 + u2) / d3);
+        double q0 = x1 * u2 * u3 / d1 + x2 * u1 * u3 / d2 + x3 * u1 * u2 / d3;
+        if (!isFinite(q2) || !isFinite(q1) || !isFinite(q0)) return null;
+        return new float[]{(float) q2, (float) q1, (float) q0};
+    }
+
+    private static boolean isFinite(double v) {
+        return !Double.isNaN(v) && !Double.isInfinite(v);
+    }
+
+    /** Weighted least-squares quadratic refit on inliers of a seed curve. */
+    private static float[] fitQuadraticWeighted(int[] xs, int[] ys, float[] w,
+                                                float q2, float q1, float q0, float tol) {
+        double[][] a = new double[3][4];
+        int inl = 0;
+        for (int i = 0; i < xs.length; i++) {
+            if (xs[i] < 0) continue;
+            double u = ys[i] - Y_CENTER;
+            if (Math.abs(qEval(q2, q1, q0, ys[i]) - xs[i]) > tol) continue;
+            double wi = Math.max(0.5f, w[i]);
+            double u2 = u * u;
+            a[0][0] += wi * u2 * u2; a[0][1] += wi * u2 * u; a[0][2] += wi * u2;
+            a[1][1] += wi * u2;      a[1][2] += wi * u;      a[2][2] += wi;
+            a[0][3] += wi * u2 * xs[i];
+            a[1][3] += wi * u * xs[i];
+            a[2][3] += wi * xs[i];
+            inl++;
+        }
+        if (inl < 4) return null;
+        a[1][0] = a[0][1]; a[2][0] = a[0][2]; a[2][1] = a[1][2];
+        // Gaussian elimination with partial pivoting.
+        for (int col = 0; col < 3; col++) {
+            int piv = col;
+            for (int r = col + 1; r < 3; r++) {
+                if (Math.abs(a[r][col]) > Math.abs(a[piv][col])) piv = r;
+            }
+            if (Math.abs(a[piv][col]) < 1e-9) return null;
+            if (piv != col) { double[] tmp = a[col]; a[col] = a[piv]; a[piv] = tmp; }
+            double div = a[col][col];
+            for (int c = col; c < 4; c++) a[col][c] /= div;
+            for (int r = 0; r < 3; r++) {
+                if (r == col) continue;
+                double f = a[r][col];
+                if (f == 0) continue;
+                for (int c = col; c < 4; c++) a[r][c] -= f * a[col][c];
+            }
+        }
+        float r2 = (float) a[0][3], r1 = (float) a[1][3], r0 = (float) a[2][3];
+        if (!isFinite(r2) || !isFinite(r1) || !isFinite(r0)) return null;
+        return new float[]{r2, r1, r0};
+    }
+
+    private static int countCurveInliers(int[] xs, int[] ys, float q2, float q1, float q0) {
+        int c = 0;
+        for (int i = 0; i < xs.length; i++) {
+            if (xs[i] >= 0 && Math.abs(qEval(q2, q1, q0, ys[i]) - xs[i]) <= 6.5f) c++;
+        }
+        return c;
+    }
+
+    /** Intersection row of the two fitted curves (lane vanishing point). For
+     *  a quadratic curve pair pick the root closest to hint within the image. */
+    private static float curveHorizonY(float l2, float l1, float l0,
+                                       float r2, float r1, float r0, float hint) {
+        double a = r2 - l2, b = r1 - l1, c = r0 - l0;
+        if (Math.abs(a) < 1e-5) {
+            if (Math.abs(b) < 1e-5) return Float.NaN;
+            double y = -c / b + Y_CENTER;
+            return (float) y;
+        }
+        double disc = b * b - 4.0 * a * c;
+        if (disc < 0) return Float.NaN;
+        double sq = Math.sqrt(disc);
+        double y1 = (-b + sq) / (2.0 * a) + Y_CENTER;
+        double y2 = (-b - sq) / (2.0 * a) + Y_CENTER;
+        boolean ok1 = y1 > 15.0 && y1 < 170.0;
+        boolean ok2 = y2 > 15.0 && y2 < 170.0;
+        if (ok1 && ok2) return (float) (Math.abs(y1 - hint) <= Math.abs(y2 - hint) ? y1 : y2);
+        if (ok1) return (float) y1;
+        if (ok2) return (float) y2;
+        return Float.NaN;
     }
 
     // ---- robust linear fit -------------------------------------------------
