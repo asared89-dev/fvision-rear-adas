@@ -38,9 +38,11 @@ video stream. No TF card, dongle license, or network needed at runtime.
   brief occlusions and sudden lane shifts, with **auto-calibration** (horizon
   row, lane width, camera mounting bias learned online from a long stable
   sample window, refined slowly after initial lock so a lane change or curve
-  cannot drag the calibration). The scan trapezoid
-  reaches near the horizon and accepts wide lanes (up to 360 px, with wider
-  search gates and off-frame bottom edges), plus a **manual
+  cannot drag the calibration). Lane edges are scanned only in a full-width
+  **near-field band** across the bottom third of the rear view (a few metres
+  behind the bumper, drawn only in that band) - far/horizon clutter is ignored.
+  Accepts **wide lanes** up to 600 px, including lanes wider than the screen
+  with bottom edges extending off-frame, plus a **manual
   calibration panel** with ruler guide (Horizon / Center shift / Width adj /
   Edge thresh.). Tap-to-mark setup lets you tap the top and bottom of both
   lane lines directly on the video: numbered markers, dashed guide lines and

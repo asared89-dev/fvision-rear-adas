@@ -251,8 +251,8 @@ public class OverlayView extends View {
         // --- lane overlay -------------------------------------------------
         if (ldwOn && r.laneFound) {
             float rawBottom = LdwDetector.GH * 0.985f;
-            // Top of the lane area follows the calibrated horizon row.
-            float rawTop = Math.max(LdwDetector.GH * 0.20f, Math.min(LdwDetector.GH * 0.62f, r.horizonY));
+            // Draw only the near-field lane detected by the bottom-third scan.
+            float rawTop = LdwDetector.SCAN_TOP_Y;
             boolean warn = r.warning || now < ldwHoldUntil;
             int laneColor = warn ? COLOR_LANE_WARN : COLOR_LANE;
 

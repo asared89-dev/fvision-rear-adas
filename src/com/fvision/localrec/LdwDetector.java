@@ -5,8 +5,10 @@ package com.fvision.localrec;
  * AUTO-CALIBRATION.
  *
  * Per preview frame (luminance at 320x180):
- *  1. Sobel edges in a trapezoid ROI.
- *  2. Edge column candidates sampled in horizontal bands across the road.
+ *  1. Sobel edges in a full-width near-field ROI (bottom third only, a few
+ *     metres behind the vehicle - no scan up to the horizon).
+ *  2. Edge column candidates sampled in dense near-field horizontal bands;
+ *     lanes wider than the frame are handled via off-frame edge extrapolation.
  *  3. LaneAi (tiny online-learning neural net) scores each candidate as a
  *     lane-line edge vs clutter; it trains itself on every confident fit.
  *  4. Robust line fit (x = a*y + b, outlier rejection) for the left and right
@@ -23,25 +25,26 @@ public class LdwDetector {
     public static final int GW = 320;
     public static final int GH = 180;
 
-    private static final int ROI_TOP = 92;
-    /** Band centre rows (y) used to sample lane edge columns. More, thinner
-     *  bands resolve dashed lines and give stable per-side line fits. The
-     *  column reaches closer to the horizon so the detected lane area covers
-     *  the full visible lane, not only its lower half. */
-    private static final int[] BANDS = {100, 110, 120, 130, 140, 150, 160, 170};
-    private static final int BAND_HALF = 3;
-    private static final int BAND_ROWS = 2 * BAND_HALF + 1;
+    private static final int ROI_TOP = 112;
+    /** Near-field scan only: roughly the bottom third of the rear view (a few
+     *  metres behind the bumper), never all the way up to the horizon. The
+     *  overlay uses the same top row so the drawn lane matches the scan area. */
+    public static final float SCAN_TOP_Y = 115f;
+    /** Band centre rows (y) used to sample lane edge columns. Dense near-field
+     *  bands resolve dashed/wide lane lines while ignoring distant clutter. */
+    private static final int[] BANDS = {117, 123, 129, 135, 141, 147, 153, 159, 165, 171};
+    private static final int BAND_HALF = 2;
     private static final float BOTTOM_Y = 176f;
-    private static final float WIDTH_TOP_Y = 100f;
+    private static final float WIDTH_TOP_Y = 117f;
     /** Rows are centred on this y for quadratic lane curves x = q2*u^2 + q1*u + q0
      *  (u = y - Y_CENTER), keeping coefficients numerically small and stable. */
-    private static final float Y_CENTER = 136f;
-    /** Lane-width acceptance / calibration range. Wide lanes (close camera or
-     *  broad highway lanes) need room beyond the old 300 px cap. */
+    private static final float Y_CENTER = 146f;
+    /** Lane-width acceptance / calibration range. Wide lanes at the bottom of
+     *  a close rear camera may exceed the image width itself. */
     private static final float MIN_LANE_WIDTH = 44f;
-    private static final float MAX_LANE_WIDTH = 360f;
-    /** Allow a fitted bottom edge to leave the frame a little on wide lanes. */
-    private static final float MAX_LANE_EDGE_OVERHANG = 64f;
+    private static final float MAX_LANE_WIDTH = 600f;
+    /** Allow fitted bottom edges to leave the frame on wide/off-centre lanes. */
+    private static final float MAX_LANE_EDGE_OVERHANG = 300f;
 
     private static final int CALIB_MIN = 24;     // frames for initial calibration (~1-2 s)
     private static final int CALIB_WINDOW = 480; // long rolling window of valid samples;
@@ -262,11 +265,9 @@ public class LdwDetector {
         double sum = 0;
         int cnt = 0;
         for (int y = ROI_TOP + 1; y < GH - 1; y++) {
-            // Wider trapezoid: 110 px half-width at ROI top -> full width at bottom.
-            int halfW = 110 + (y - ROI_TOP) * 49 / (GH - 2 - ROI_TOP);
-            int x0 = Math.max(1, 160 - halfW);
-            int x1 = Math.min(GW - 2, 160 + halfW);
-            for (int x = x0; x <= x1; x++) {
+            // Full-width near-field ROI: wide lanes can enter/exit the frame
+            // at the edges rather than converging inside a narrow trapezoid.
+            for (int x = 1; x <= GW - 2; x++) {
                 int i = y * GW + x;
                 int gx = -lum[i - GW - 1] - 2 * lum[i - 1] - lum[i + GW - 1]
                         + lum[i - GW + 1] + 2 * lum[i + 1] + lum[i + GW + 1];
@@ -313,10 +314,7 @@ public class LdwDetector {
         double mean = sum / cnt;
         double var = 0;
         for (int y = ROI_TOP + 1; y < GH - 1; y += 3) {
-            int halfW = 110 + (y - ROI_TOP) * 49 / (GH - 2 - ROI_TOP);
-            int x0 = Math.max(1, 160 - halfW);
-            int x1 = Math.min(GW - 2, 160 + halfW);
-            for (int x = x0; x <= x1; x += 3) {
+            for (int x = 1; x <= GW - 2; x += 3) {
                 double d = mag[y * GW + x] - mean;
                 var += d * d;
             }
@@ -607,7 +605,7 @@ public class LdwDetector {
     /** Search half-width around an expected lane edge during acquisition.
      *  Slightly wider than the width prior so wide lanes are still captured. */
     private static float initialSearchGate(float halfW) {
-        return clamp(0.65f * halfW + 20f, 24f, 96f);
+        return clamp(0.65f * halfW + 70f, 80f, 180f);
     }
 
     private float expectedHalfWidth(float tY) {
@@ -1022,7 +1020,7 @@ public class LdwDetector {
 
     /**
      * Robust weighted line fit x = a*y + b over per-band samples (x<0 = missing
-     * band). Exhaustive two-point consensus over the (at most 8) valid samples
+     * band). Exhaustive two-point consensus over the valid near-field samples
      * picks the line with the largest weighted inlier support; noisy or stray
      * shoulder/vehicle edges therefore cannot pull the fit. Falls back to null
      * unless at least 3 bands agree.
