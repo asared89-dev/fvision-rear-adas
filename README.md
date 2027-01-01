@@ -41,8 +41,9 @@ video stream. No TF card, dongle license, or network needed at runtime.
   cannot drag the calibration). Lane edges are scanned only in a full-width
   **near-field band** across the bottom third of the rear view (a few metres
   behind the bumper, drawn only in that band) - far/horizon clutter is ignored.
-  Accepts **wide lanes** up to 600 px, including lanes wider than the screen
-  with bottom edges extending off-frame, plus a **manual
+  Accepts **wide lanes** up to 640 px, including lanes wider than the screen
+  with bottom edges extending off-frame (straight-line fit fallback when too
+  few bands support quadratic extrapolation), plus a **manual
   calibration panel** with ruler guide (Horizon / Center shift / Width adj /
   Edge thresh.). Tap-to-mark setup lets you tap the top and bottom of both
   lane lines directly on the video: numbered markers, dashed guide lines and

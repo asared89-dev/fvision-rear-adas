@@ -42,7 +42,7 @@ public class LdwDetector {
     /** Lane-width acceptance / calibration range. Wide lanes at the bottom of
      *  a close rear camera may exceed the image width itself. */
     private static final float MIN_LANE_WIDTH = 44f;
-    private static final float MAX_LANE_WIDTH = 600f;
+    private static final float MAX_LANE_WIDTH = 640f;
     /** Allow fitted bottom edges to leave the frame on wide/off-centre lanes. */
     private static final float MAX_LANE_EDGE_OVERHANG = 300f;
 
@@ -398,7 +398,7 @@ public class LdwDetector {
                 float expC = 160f + (centerBias + manualBiasAdj) * tY;
                 float halfW = expectedHalfWidth(tY);
                 selectBand(bi, nCand, expC - halfW, expC + halfW,
-                        initialSearchGate(halfW));
+                        initialSearchGate(halfW, tY));
             }
         }
 
@@ -422,7 +422,7 @@ public class LdwDetector {
                 float expC = 160f + (centerBias + manualBiasAdj) * tY;
                 float halfW = expectedHalfWidth(tY);
                 selectBand(bi, nCand, expC - halfW, expC + halfW,
-                        initialSearchGate(halfW));
+                        initialSearchGate(halfW, tY));
             }
             fitL = fitLaneBoundary(fitLX, fitLW, BANDS);
             fitR = fitLaneBoundary(fitRX, fitRW, BANDS);
@@ -604,8 +604,10 @@ public class LdwDetector {
 
     /** Search half-width around an expected lane edge during acquisition.
      *  Slightly wider than the width prior so wide lanes are still captured. */
-    private static float initialSearchGate(float halfW) {
-        return clamp(0.65f * halfW + 70f, 80f, 180f);
+    private static float initialSearchGate(float halfW, float tY) {
+        float maxHalf = 0.5f * MAX_LANE_WIDTH * tY;
+        float wideGate = Math.max(0f, maxHalf - halfW) + 40f;
+        return clamp(Math.max(0.65f * halfW + 70f, wideGate), 80f, 180f);
     }
 
     private float expectedHalfWidth(float tY) {
@@ -860,10 +862,19 @@ public class LdwDetector {
      *  preferred; falls back to a straight line when too few bands exist or
      *  no curved consensus is found). Returns {q2,q1,q0} or null. */
     private float[] fitLaneBoundary(int[] xs, float[] w, int[] ys) {
-        int valid = 0;
-        for (int i = 0; i < xs.length; i++) if (xs[i] >= 0) valid++;
+        int valid = 0, minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+        for (int i = 0; i < xs.length; i++) {
+            if (xs[i] >= 0) {
+                valid++;
+                if (ys[i] < minY) minY = ys[i];
+                if (ys[i] > maxY) maxY = ys[i];
+            }
+        }
         if (valid < 3) return null;
-        if (valid >= 4) {
+        // Quadratic extrapolation from a narrow y-span is ill-conditioned
+        // (e.g. very wide lanes whose edges leave the frame near the bottom);
+        // use the robust straight-line fit unless enough rows support a curve.
+        if (valid >= 4 && maxY - minY >= 24) {
             float[] q = fitQuadraticRobust(xs, w, ys);
             if (q != null) return q;
         }
