@@ -61,8 +61,17 @@ video stream. No TF card, dongle license, or network needed at runtime.
   two-column grid inside a height-bounded scroll view for small split-screen
   panes, so chips and buttons no longer crowd or overlap the top chrome.
 - **Visual alerts only (finalized):** banner + chip + box highlighting.
-  Sound was removed after extensive testing showed this ROM pauses FM radio
-  for any external playback regardless of stream/focus.
+  All sound/ToneGenerator/audio-focus code and UI were removed after testing
+  showed this ROM pauses FM radio for any external playback regardless of
+  stream/focus.
+- **Upright OSD badge** — covers the camera's burned-in (mirrored and
+  stale-clock) OSD strip and renders an upright GPS-speed + headunit-clock
+  badge in the same corner.
+- **Split-screen friendly calibration** — in narrow panes the calibration
+  panel docks to the bottom as a compact 2-column grid and shrinks the video
+  container so it never covers the video or blocks lane taps.
+- **No network/licensing** — legacy dongle activation, key-store commands and
+  plain-HTTP licensing code were removed; the app needs no INTERNET permission.
 
 ## Architecture
 

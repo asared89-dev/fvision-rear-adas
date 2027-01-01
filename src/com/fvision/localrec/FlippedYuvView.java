@@ -14,15 +14,16 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
- * Mirror-flipped preview surface for the rear camera.
+ * YUV420 preview surface for the rear camera, with a shader-based horizontal
+ * mirror toggle and 16:9 letterboxing.
  *
  * The native library draws the raw rear feed to its own surface and ignores
- * View transforms on this ROM, so flipping must happen in our own renderer:
- * preview frames (YUV420 planar, 1280x720) are uploaded as three luminance
- * textures and sampled with flipped U coordinates in the fragment shader
- * (zero per-pixel CPU work). The surface is translucent and draws nothing
- * until the first valid YUV420 frame arrives, so the native preview shows
- * through as a fallback for any other format.
+ * View transforms on this ROM, so both the mirrored and raw modes are rendered
+ * here from the YUV frames uploaded by the preview callback. Rendering raw
+ * through this view as well keeps letterboxing and overlay alignment identical
+ * in both modes (the native full-pane preview is only used until the first
+ * YUV frame arrives). The surface is translucent until a valid YUV420 frame
+ * arrives, so the native preview shows through as a fallback for other formats.
  */
 public class FlippedYuvView extends GLSurfaceView {
     private static final String TAG = "LocalRec";
@@ -32,6 +33,8 @@ public class FlippedYuvView extends GLSurfaceView {
 
     private volatile byte[] frame = null;
     private volatile int seq = 0;
+    private volatile boolean mirror = true;
+    private volatile boolean hasFrame = false;
 
     public FlippedYuvView(Context ctx) {
         super(ctx);
@@ -48,14 +51,27 @@ public class FlippedYuvView extends GLSurfaceView {
         if (f[0] == (byte) 0xFF && f[1] == (byte) 0xD8) return; // MJPEG: no YUV planes
         frame = f;
         seq++;
+        hasFrame = true;
         requestRender();
+    }
+
+    public boolean hasFrame() {
+        return hasFrame;
+    }
+
+    /** Switch between mirrored rear-view and raw unmirrored orientation. */
+    public void setMirror(boolean m) {
+        if (mirror != m) {
+            mirror = m;
+            requestRender();
+        }
     }
 
     private class RendererImpl implements GLSurfaceView.Renderer {
         private int program = 0;
         private int texY = 0, texU = 0, texV = 0;
         private int posLoc = -1, uvLoc = -1;
-        private int uYLoc = -1, uULoc = -1, uVLoc = -1;
+        private int uYLoc = -1, uULoc = -1, uVLoc = -1, uMirrorLoc = -1;
         private int uploadedSeq = -1;
         private boolean ready = false;
         private FloatBuffer posBuf = null, uvBuf = null;
@@ -72,9 +88,10 @@ public class FlippedYuvView extends GLSurfaceView {
                 "uniform sampler2D uY;\n" +
                 "uniform sampler2D uU;\n" +
                 "uniform sampler2D uV;\n" +
+                "uniform float uMirror;\n" +
                 "varying vec2 vUv;\n" +
                 "void main(){\n" +
-                "  vec2 uv = vec2(1.0 - vUv.x, vUv.y);\n" +
+                "  vec2 uv = vec2(uMirror > 0.5 ? 1.0 - vUv.x : vUv.x, vUv.y);\n" +
                 "  float y = texture2D(uY, uv).r;\n" +
                 "  float u = texture2D(uU, uv).r - 0.5;\n" +
                 "  float v = texture2D(uV, uv).r - 0.5;\n" +
@@ -120,6 +137,7 @@ public class FlippedYuvView extends GLSurfaceView {
             uYLoc = GLES20.glGetUniformLocation(program, "uY");
             uULoc = GLES20.glGetUniformLocation(program, "uU");
             uVLoc = GLES20.glGetUniformLocation(program, "uV");
+            uMirrorLoc = GLES20.glGetUniformLocation(program, "uMirror");
             texY = makeTex(W, H);
             texU = makeTex(W / 2, H / 2);
             texV = makeTex(W / 2, H / 2);
@@ -188,6 +206,7 @@ public class FlippedYuvView extends GLSurfaceView {
             if (sa > va) fitW = (int) (viewH * va); else fitH = (int) (viewW / va);
             GLES20.glViewport((viewW - fitW) / 2, (viewH - fitH) / 2, fitW, fitH);
             GLES20.glUseProgram(program);
+            GLES20.glUniform1f(uMirrorLoc, mirror ? 1f : 0f);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texY);
             GLES20.glUniform1i(uYLoc, 0);

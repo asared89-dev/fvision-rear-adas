@@ -8,39 +8,30 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
-import android.media.AudioManager;
-import android.media.ToneGenerator;
-import android.content.pm.PackageManager;
-import android.hardware.usb.UsbDevice;
-import android.hardware.usb.UsbManager;
+import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
-import android.opengl.GLSurfaceView;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
-import javax.microedition.khronos.egl.EGLConfig;
-import javax.microedition.khronos.opengles.GL10;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import com.fvision.camera.adas.bean.AdasModel;
-import com.fvision.camera.adas.bean.DrawInfo;
 import com.fvision.camera.bean.DevFileName;
 import com.fvision.camera.iface.ICoreClientCallback;
 import com.fvision.camera.manager.DevFileNameManager;
@@ -49,24 +40,18 @@ import com.serenegiant.usb.IFrameCallback;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.util.Calendar;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLEncoder;
-import org.json.JSONObject;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
 
 /**
- * ADAS-only build: UVC preview + AdasPlus processing of 1280x720 frames.
- * No local recording. Dongle identity (UUID/secret) is fetched over the
- * USB command channel (requests 25/23, same as the original CmdManager)
- * to license-init the ADAS engine.
+ * FVision Rear ADAS activity: UVC rear-camera preview, lane-departure and
+ * vehicle/radar overlays, fully on-device with no license or network use.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "LocalRec";
     private static final String AI_PREFS = "adas_ai";
     private static final int PERM_REQ = 1;
-    private static final int FRAME_LEN = 1280 * 720 * 3 / 2;
 
     private GLSurfaceView surfaceView;
     private OverlayView overlayView;
@@ -89,9 +74,6 @@ public class MainActivity extends Activity {
     private long lastWatchFrames = -1;
     private int staleTicks = 0;
     private UvcCamera camera;
-    private AdasModel adasModel;
-    private boolean adasInitOk = false;
-    private volatile long adasFrames = 0;
     private volatile long previewFrames = 0;
     private volatile String frameFormat = "?";
     private volatile int lastFrameLen = 0;
@@ -101,12 +83,8 @@ public class MainActivity extends Activity {
     private final VehicleDetector vehicleDetector = new VehicleDetector();
     private volatile float gpsSpeedKmh = -1f;
     private volatile long lastGpsFixMs = 0;
-    private ToneGenerator toneGen;
-    private AudioManager audioManager;
-    // Beep-only alerts (spoken/full mode removed by user request).
-    private volatile boolean soundEnabled = false; // finalized: visual alerts only by default
-    private Button soundButton;
     private Button flipButton;
+    private FrameLayout videoContainer;
     private FrameLayout surfaceContainer;
     private ScrollView buttonsScroll;
     private LinearLayout buttonsColA, buttonsColB;
@@ -114,10 +92,6 @@ public class MainActivity extends Activity {
     private TextView versionView;
     private FlippedYuvView yuvFlipView;
     private volatile boolean flipView = true;
-    // Distinct alert types (priority: rear > cut-in > overtake > lane).
-    private static final int ALERT_LDW = 0, ALERT_REAR = 1, ALERT_OVERTAKE = 2, ALERT_CUTIN = 3;
-    private final long[] lastAlertMs = new long[4];
-    private final long[] alertCooldownMs = {1500, 3000, 3500, 3500};
     private LocationManager locationManager;
     private final LocationListener locationListener = new LocationListener() {
         @Override public void onLocationChanged(Location loc) {
@@ -131,15 +105,17 @@ public class MainActivity extends Activity {
         @Override public void onProviderEnabled(String p) {}
         @Override public void onProviderDisabled(String p) {}
     };
-    private volatile int lastLdw = -1;
-    private volatile int lastFcw = -1;
-    private volatile float lastSpeed = -1f;
-    private volatile int lastCalib = -1;
     private int aiSaveTick = 0;
     private String appVersionName = "?";
     private View lanePanelView;
     private TextView laneSub;
     private TextView horizVal, biasVal, widthVal, sensVal;
+    private LinearLayout laneRowsWrap, laneColA, laneColB;
+    private LinearLayout rowHorizon, rowBias, rowWidth, rowSens;
+    private LinearLayout laneBtnRow;
+    private boolean lanePanelOpen = false;
+    private boolean lanePanelCompact = false;
+    private int lastRootWidth = 0, lastRootHeight = 0;
     private float manHadj = 0f, manBadj = 0f, manWadj = 0f, manSens = 1.5f;
     private int calibTapCount = 0;
     private final float[] calibTapX = new float[4];
@@ -239,6 +215,7 @@ public class MainActivity extends Activity {
                 speedChip.set(effectiveSpeedKmh() < 0 ? "—" : String.format(java.util.Locale.US, "%.0f km/h", effectiveSpeedKmh()),
                         effectiveSpeedKmh() < 0 ? COLOR_MUTED : COLOR_TEXT);
             }
+            if (overlayView != null) overlayView.setHudSpeed(effectiveSpeedKmh());
             if (objectsChip != null) {
                 int n = vehicleDetector.detections != null ? vehicleDetector.detections.size() : 0;
                 objectsChip.set(n == 0 ? "none" : String.valueOf(n), n > 0 ? COLOR_TEXT : COLOR_MUTED);
@@ -425,9 +402,7 @@ public class MainActivity extends Activity {
                 int[] lum = lumReuse;
                 ldw.setEgoSpeedKmh(effectiveSpeedKmh());
                 LdwDetector.Result r = ldw.process(lum, System.currentTimeMillis());
-                if (r.warning && effectiveSpeedKmh() > 25) {
-                    playAlert(ALERT_LDW);
-                }
+                // Lane-departure warnings are visual only (banner + chips).
                 // Persist the online-learned lane-edge classifier frequently
                 // so continuous learning is never lost on process kill.
                 if (++aiSaveTick >= 150) {
@@ -454,15 +429,6 @@ public class MainActivity extends Activity {
                 detectHandler.post(() -> {
                     try {
                         vehicleDetector.detect(dc);
-                        if (effectiveSpeedKmh() < 0 || effectiveSpeedKmh() > 25) {
-                            if (vehicleDetector.rearCollisionWarning) {
-                                playAlert(ALERT_REAR);
-                            } else if (vehicleDetector.cutInWarning) {
-                                playAlert(ALERT_CUTIN, vehicleDetector.cutInSide);
-                            } else if (vehicleDetector.overtakeWarning) {
-                                playAlert(ALERT_OVERTAKE, vehicleDetector.overtakeSide);
-                            }
-                        }
                     } finally { detectBusy.set(false); }
                 });
             }
@@ -471,193 +437,6 @@ public class MainActivity extends Activity {
             Log.e(TAG, "frame process failed", e);
         }
     }
-
-    /** Play every alert sound in sequence so the driver can hear each one. */
-    private void testSounds() {
-        if (!soundEnabled) {
-            toast("Sounds are OFF (visual alerts only)");
-            return;
-        }
-        toast("Testing alert sounds…");
-        int[] order = {ALERT_LDW, ALERT_OVERTAKE, ALERT_CUTIN, ALERT_REAR};
-        int[] sides = {0, -1, 1, 0};
-        for (int i = 0; i < order.length; i++) {
-            final int t = order[i];
-            final int sd = sides[i];
-            ui.postDelayed(() -> {
-                synchronized (lastAlertMs) { lastAlertMs[t] = 0; } // bypass cooldown
-                playAlert(t, sd);
-            }, i * 2800L);
-        }
-    }
-
-    private ToneGenerator ensureToneGen() {
-        if (toneGen == null) toneGen = new ToneGenerator(AudioManager.STREAM_RING, 100);
-        return toneGen;
-    }
-
-    private void toneOnce(int tone, int durMs, int delayMs) {
-        ui.postDelayed(() -> {
-            try { ensureToneGen().startTone(tone, durMs); } catch (Throwable ignored) {}
-        }, delayMs);
-    }
-
-    /**
-     * Distinct sound per alert type (all speed-gated by callers):
-     *  LDW       -> warning_lane.wav          (soft lane pattern)
-     *  REAR      -> warning_car.wav @1.15x    (urgent car warning)
-     *  OVERTAKE  -> warning_stopgo.wav        (different timbre)
-     *  CUT-IN    -> triple high tone pattern  (no original equivalent)
-     * Falls back to tone patterns until the WAVs finish loading.
-     */
-
-
-    private volatile boolean resumeMusicAfterAlert = false;
-
-    private final AudioManager.OnAudioFocusChangeListener alertFocusListener = change -> {};
-    private volatile boolean alertFocusHeld = false;
-
-    private final Runnable mediaResumeRunnable = () -> {
-        if (!resumeMusicAfterAlert) return;
-        resumeMusicAfterAlert = false;
-        try {
-            if (audioManager != null && alertFocusHeld) {
-                audioManager.abandonAudioFocus(alertFocusListener);
-                alertFocusHeld = false;
-                Log.i(TAG, "alert focus abandoned (resume trigger)");
-            }
-        } catch (Throwable ignored) {}
-        dispatchMediaPlayResume();
-    };
-
-    private boolean safeIsMusicActive() {
-        try {
-            if (audioManager == null) {
-                audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            }
-            return audioManager != null && audioManager.isMusicActive();
-        } catch (Throwable e) {
-            return false;
-        }
-    }
-
-    /** Resume radio/media paused by alert playback, mirroring the original
-     *  app's SoundManager.sendMediaButton(126) ordered broadcast. */
-    private void requestAlertFocusDuck() {
-        try {
-            if (audioManager == null) {
-                audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            }
-            if (audioManager != null) {
-                int r = audioManager.requestAudioFocus(alertFocusListener,
-                        AudioManager.STREAM_RING, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
-                alertFocusHeld = (r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
-                Log.i(TAG, "alert focus req=" + r);
-            }
-        } catch (Throwable e) {
-            Log.i(TAG, "alert focus request failed: " + e);
-        }
-    }
-
-    private void dispatchMediaPlayResume() {
-        // Primary: com.syu.music's registered musicservicecommand receiver
-        // (verified in dumpsys activity broadcasts). "play" is idempotent.
-        try {
-            Intent cmd = new Intent("com.android.music.musicservicecommand");
-            cmd.putExtra("command", "play");
-            cmd.putExtra("package", getPackageName());
-            sendBroadcast(cmd);
-            Log.i(TAG, "media resume dispatched (musicservicecommand)");
-        } catch (Throwable e) {
-            Log.i(TAG, "media resume musicservicecommand failed: " + e);
-        }
-        // Direct media-session dispatch (routes to the FM app's session
-        // mediaButtonReceiver PendingIntent) + ordered broadcast fallback
-        // (the original app's pattern). MEDIA_PLAY is play-only/idempotent.
-        try {
-            if (audioManager == null) {
-                audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            }
-            if (audioManager != null) {
-                audioManager.dispatchMediaKeyEvent(
-                        new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY));
-                audioManager.dispatchMediaKeyEvent(
-                        new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY));
-            }
-            Log.i(TAG, "media resume dispatched (direct)");
-        } catch (Throwable e) {
-            Log.i(TAG, "media resume direct failed: " + e);
-        }
-        try {
-            KeyEvent ev = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY);
-            Intent intent = new Intent("android.intent.action.MEDIA_BUTTON");
-            intent.putExtra("android.intent.extra.KEY_EVENT", ev);
-            sendOrderedBroadcast(intent, null);
-            Log.i(TAG, "media resume dispatched (broadcast)");
-        } catch (Throwable e) {
-            Log.i(TAG, "media resume broadcast failed: " + e);
-        }
-    }
-
-    private void playAlert(int type) { playAlert(type, 0); }
-
-    /**
-     * Rear-ADAS alert sounds for a REAR camera. The bundled warning_car /
-     * warning_stopgo WAVs are front-ADAS voice clips and are intentionally
-     * NOT used. Nothing here requests audio focus, so other audio
-     * (radio/media) is never stopped or ducked: beeps + pre-synthesized
-     * spoken rear warnings play on the notification stream.
-     */
-    private void playAlert(int type, int side) {
-        if (!soundEnabled) return;
-        long now = System.currentTimeMillis();
-        synchronized (lastAlertMs) {
-            if (now - lastAlertMs[type] < alertCooldownMs[type]) return;
-            lastAlertMs[type] = now;
-        }
-        boolean wasMusic = safeIsMusicActive();
-        Log.i(TAG, "alert musicActive=" + wasMusic + " type=" + type);
-        requestAlertFocusDuck();
-        // This ROM pauses FM for any external playback but isMusicActive()
-        // stays false for the hardware tuner, so resume unconditionally:
-        // MEDIA_PLAY is a no-op when already playing, and restarts the
-        // radio after it was paused by this alert (original app pattern).
-        resumeMusicAfterAlert = true;
-        ui.removeCallbacks(mediaResumeRunnable);
-        ui.postDelayed(mediaResumeRunnable, 2800);
-        switch (type) {
-            case ALERT_REAR:
-                toneOnce(ToneGenerator.TONE_PROP_NACK, 250, 0);
-                toneOnce(ToneGenerator.TONE_PROP_NACK, 250, 300);
-                Log.i(TAG, "alert sound type=1 rear-tones");
-                break;
-            case ALERT_CUTIN:
-                toneOnce(ToneGenerator.TONE_PROP_BEEP, 120, 0);
-                toneOnce(ToneGenerator.TONE_PROP_BEEP, 120, 160);
-                toneOnce(ToneGenerator.TONE_PROP_BEEP, 160, 320);
-                Log.i(TAG, "alert sound type=3 cutin-tones");
-                break;
-            case ALERT_OVERTAKE:
-                toneOnce(ToneGenerator.TONE_PROP_BEEP, 150, 0);
-                toneOnce(ToneGenerator.TONE_PROP_BEEP, 150, 200);
-                Log.i(TAG, "alert sound type=2 overtake-tones");
-                break;
-            default: // ALERT_LDW (beep only)
-                Log.i(TAG, "alert sound type=0 tone");
-                toneOnce(ToneGenerator.TONE_PROP_ACK, 180, 0);
-                break;
-        }
-    }
-
-    /** Play a pre-synthesized spoken rear warning WAV (no focus request). */
-    private final IFrameCallback adasFrame = frame -> {
-        if (frame == null || frame.length != FRAME_LEN) return;
-        adasHandler.post(() -> {
-            adasFrames++;
-            AdasModel m = adasModel;
-            if (m != null) m.processData(frame, 1280, 720);
-        });
-    };
 
     private final ICoreClientCallback coreCallback = new ICoreClientCallback() {
         @Override public void initCmd(boolean ok, String err) {
@@ -682,12 +461,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (getIntent() != null) {
-            pendingActCode = getIntent().getStringExtra("actcode");
-            if (pendingActCode != null) Log.i(TAG, "actcode from intent: " + pendingActCode);
-            pendingFormat = getIntent().getBooleanExtra("format", false);
-            if (pendingFormat) Log.i(TAG, "format TF requested via intent");
-        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         adasThread = new HandlerThread("adas");
         adasThread.start();
@@ -713,10 +486,6 @@ public class MainActivity extends Activity {
                     .getPackageInfo(getPackageName(), 0).versionName;
         } catch (Throwable ignored) {}
         Log.i(TAG, "app version v" + appVersionName);
-        SharedPreferences prefs = getSharedPreferences(AI_PREFS, MODE_PRIVATE);
-        soundEnabled = prefs.contains("sound_enabled")
-                ? prefs.getBoolean("sound_enabled", false)
-                : prefs.getInt("sound_mode", 0) != 0;
         manHadj = getSharedPreferences(AI_PREFS, MODE_PRIVATE).getFloat("lane_hadj", 0f);
         manBadj = getSharedPreferences(AI_PREFS, MODE_PRIVATE).getFloat("lane_badj", 0f);
         manWadj = getSharedPreferences(AI_PREFS, MODE_PRIVATE).getFloat("lane_wadj", 0f);
@@ -725,6 +494,7 @@ public class MainActivity extends Activity {
         flipView = getSharedPreferences(AI_PREFS, MODE_PRIVATE).getBoolean("flip_view", true);
 
         FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF0A0E14);
         surfaceView = new GLSurfaceView(this);
         surfaceView.setEGLContextClientVersion(2);
         surfaceView.setRenderer(new GLSurfaceView.Renderer() {
@@ -739,30 +509,41 @@ public class MainActivity extends Activity {
                 maybeInitCamera();
             }
             @Override public void onDrawFrame(GL10 gl) {
-                UvcCamera.getInstance().drawESFrame();
+                // Once YUV frames are arriving, FlippedYuvView renders the
+                // picture (mirrored or raw) on top; skip the hidden native
+                // draw so it does not burn GPU/CPU under an opaque surface.
+                if (yuvFlipView == null || !yuvFlipView.hasFrame()) {
+                    UvcCamera.getInstance().drawESFrame();
+                }
             }
         });
         surfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-        // Mirror-flip the video on a container (the native surface ignores
-        // transform on the GLSurfaceView itself on this ROM).
+        // Video layer container: resized in lane-calibration mode so the
+        // calibration panel never covers the camera picture or blocks taps.
+        videoContainer = new FrameLayout(this);
+        videoContainer.setBackgroundColor(0xFF000000);
+        root.addView(videoContainer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Native surface kept as a fallback until the first YUV frame arrives.
         surfaceContainer = new FrameLayout(this);
         surfaceContainer.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         surfaceContainer.setScaleX(1f); // view transforms are ignored by the native surface here
-        root.addView(surfaceContainer, new FrameLayout.LayoutParams(
+        videoContainer.addView(surfaceContainer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Software-flipped preview on top of the native surface (the native
-        // surface ignores View transforms on this ROM). Falls back to the
-        // native raw preview whenever no YUV420 frame has been uploaded.
+        // Software-rendered preview (letterboxed, mirror toggle in shader).
+        // Falls back to the native preview whenever no YUV420 frame arrives.
         yuvFlipView = new FlippedYuvView(this);
-        yuvFlipView.setVisibility(flipView ? View.VISIBLE : View.GONE);
-        root.addView(yuvFlipView, new FrameLayout.LayoutParams(
+        yuvFlipView.setVisibility(View.VISIBLE);
+        yuvFlipView.setMirror(flipView);
+        videoContainer.addView(yuvFlipView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         overlayView = new OverlayView(this, ldw, vehicleDetector);
         overlayView.setFlipped(flipView);
-        root.addView(overlayView, new FrameLayout.LayoutParams(
+        videoContainer.addView(overlayView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         // ---- top bar ------------------------------------------------------
@@ -883,17 +664,6 @@ public class MainActivity extends Activity {
             ldw.resetCalibration();
             toast("Lane calibration reset — recalibrating");
         });
-        soundButton = makeButton("Sound ON", false);
-        soundButton.setOnClickListener(v -> {
-            soundEnabled = !soundEnabled;
-            getSharedPreferences(AI_PREFS, MODE_PRIVATE).edit()
-                    .putBoolean("sound_enabled", soundEnabled).remove("sound_mode").apply();
-            updateSoundButton();
-            toast(soundEnabled ? "Alert sounds on (beeps)" : "Alert sounds muted");
-            if (soundEnabled) playAlert(ALERT_LDW);
-        });
-        Button testSoundButton = makeButton("Test sounds", false);
-        testSoundButton.setOnClickListener(v -> testSounds());
         versionView = new TextView(this);
         versionView.setText("v" + appVersionName);
         versionView.setTextColor(COLOR_MUTED);
@@ -902,7 +672,7 @@ public class MainActivity extends Activity {
         versionView.setGravity(Gravity.END);
         versionView.setPadding(0, 0, dp(4), dp(2));
 
-        // Two balanced columns (4/5 rows) instead of one tall 9-button stack.
+        // Two columns (ADAS/LDW/view/lane on the left, tools on the right).
         addSettingView(colA, versionView, false);
         addSettingButton(colA, adasButton);
         addSettingButton(colA, ldwButton);
@@ -912,25 +682,16 @@ public class MainActivity extends Activity {
             getSharedPreferences(AI_PREFS, MODE_PRIVATE).edit()
                     .putBoolean("flip_view", flipView).apply();
             if (yuvFlipView != null) {
-                yuvFlipView.setVisibility(flipView ? View.VISIBLE : View.GONE);
+                yuvFlipView.setMirror(flipView);
             }
             if (overlayView != null) overlayView.setFlipped(flipView);
             updateFlipButton();
-            toast(flipView ? "Camera view flipped (mirror)" : "Camera view raw");
+            toast(flipView ? "Camera view mirrored" : "Camera view raw");
         });
         Button laneCalibButton = makeButton("Lane calib.", false);
-        laneCalibButton.setOnClickListener(v -> {
-            if (bottomRowView != null) bottomRowView.setVisibility(View.GONE);
-            if (settingsButton != null) settingsButton.setVisibility(View.GONE);
-            if (topBarView != null) topBarView.setVisibility(View.GONE);
-            if (lanePanelView != null) lanePanelView.setVisibility(View.VISIBLE);
-            if (overlayView != null) overlayView.setRulerOn(true);
-            startLaneTapCalibration();
-        });
+        laneCalibButton.setOnClickListener(v -> openLaneCalibration());
         addSettingButton(colA, laneCalibButton);
 
-        addSettingButton(colB, soundButton);
-        addSettingButton(colB, testSoundButton);
         addSettingButton(colB, debugButton);
         addSettingButton(colB, restartButton);
         addSettingButton(colB, resetCalibButton);
@@ -976,19 +737,32 @@ public class MainActivity extends Activity {
         biasVal = new TextView(this);
         widthVal = new TextView(this);
         sensVal = new TextView(this);
-        lanePanel.addView(stepperRow("Horizon", horizVal,
+        laneRowsWrap = new LinearLayout(this);
+        laneRowsWrap.setOrientation(LinearLayout.VERTICAL);
+        laneColA = new LinearLayout(this);
+        laneColA.setOrientation(LinearLayout.VERTICAL);
+        laneColB = new LinearLayout(this);
+        laneColB.setOrientation(LinearLayout.VERTICAL);
+        rowHorizon = stepperRow("Horizon", horizVal,
                 () -> { manHadj = Math.max(-40f, manHadj - 4f); applyManualLane(); },
-                () -> { manHadj = Math.min(40f, manHadj + 4f); applyManualLane(); }));
-        lanePanel.addView(stepperRow("Center shift", biasVal,
+                () -> { manHadj = Math.min(40f, manHadj + 4f); applyManualLane(); });
+        rowBias = stepperRow("Center shift", biasVal,
                 () -> { manBadj = Math.max(-120f, manBadj - 4f); applyManualLane(); },
-                () -> { manBadj = Math.min(120f, manBadj + 4f); applyManualLane(); }));
-        lanePanel.addView(stepperRow("Width adj", widthVal,
+                () -> { manBadj = Math.min(120f, manBadj + 4f); applyManualLane(); });
+        rowWidth = stepperRow("Width adj", widthVal,
                 () -> { manWadj = Math.max(-40f, manWadj - 8f); applyManualLane(); },
-                () -> { manWadj = Math.min(240f, manWadj + 8f); applyManualLane(); }));
-        lanePanel.addView(stepperRow("Edge thresh.", sensVal,
+                () -> { manWadj = Math.min(240f, manWadj + 8f); applyManualLane(); });
+        rowSens = stepperRow("Edge thresh.", sensVal,
                 () -> { manSens = Math.max(0.75f, manSens - 0.25f); applyManualLane(); },
-                () -> { manSens = Math.min(2.25f, manSens + 0.25f); applyManualLane(); }));
-        LinearLayout laneBtnRow = new LinearLayout(this);
+                () -> { manSens = Math.min(2.25f, manSens + 0.25f); applyManualLane(); });
+        laneColA.addView(rowHorizon);
+        laneColA.addView(rowBias);
+        laneColA.addView(rowWidth);
+        laneColA.addView(rowSens);
+        laneRowsWrap.addView(laneColA, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        lanePanel.addView(laneRowsWrap);
+        laneBtnRow = new LinearLayout(this);
         laneBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         Button resetManualBtn = makeButton("Reset manual", false);
         resetManualBtn.setOnClickListener(v -> {
@@ -1000,6 +774,7 @@ public class MainActivity extends Activity {
         });
         Button laneBackBtn = makeButton("Back", true);
         laneBackBtn.setOnClickListener(v -> {
+            lanePanelOpen = false;
             if (lanePanelView != null) lanePanelView.setVisibility(View.GONE);
             if (bottomRowView != null) bottomRowView.setVisibility(View.VISIBLE);
             if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
@@ -1008,6 +783,7 @@ public class MainActivity extends Activity {
                 overlayView.setRulerOn(false);
                 overlayView.endLaneCalib();
             }
+            applyLanePanelVideoInset();
             calibTapCount = 0;
             calibGuideValid = false;
         });
@@ -1071,7 +847,6 @@ public class MainActivity extends Activity {
         setContentView(root);
         updateAdasButton();
         updateLdwButton();
-        updateSoundButton();
         updateFlipButton();
 
         IntentFilter filter = new IntentFilter(USB_PERMISSION_ACTION);
@@ -1297,6 +1072,146 @@ public class MainActivity extends Activity {
         return row;
     }
 
+    private void openLaneCalibration() {
+        lanePanelOpen = true;
+        if (bottomRowView != null) bottomRowView.setVisibility(View.GONE);
+        if (settingsButton != null) settingsButton.setVisibility(View.GONE);
+        if (topBarView != null) topBarView.setVisibility(View.GONE);
+        if (lanePanelView != null) lanePanelView.setVisibility(View.VISIBLE);
+        if (overlayView != null) overlayView.setRulerOn(true);
+        int w = lastRootWidth > 0 ? lastRootWidth : getWindow().getDecorView().getWidth();
+        boolean compact = isCompactWidth(w);
+        applyLanePanelLayout(compact);
+        if (lanePanelView != null) lanePanelView.post(this::applyLanePanelVideoInset);
+        startLaneTapCalibration();
+    }
+
+    private boolean isCompactWidth(int widthPx) {
+        float density = getResources().getDisplayMetrics().density;
+        return widthPx / Math.max(0.1f, density) < 900f;
+    }
+
+    /**
+     * Layout the calibration panel for the current window: docked right on
+     * wide/fullscreen windows, docked bottom with a 2-column stepper grid on
+     * narrow split-screen panes so the video stays unobstructed above it.
+     */
+    private void applyLanePanelLayout(boolean compact) {
+        if (lanePanelView == null || laneRowsWrap == null) return;
+        if (compact != lanePanelCompact || laneColA.getChildCount() == 0) {
+            lanePanelCompact = compact;
+            laneColA.removeAllViews();
+            laneColB.removeAllViews();
+            laneRowsWrap.removeAllViews();
+            if (compact) {
+                laneRowsWrap.setOrientation(LinearLayout.HORIZONTAL);
+                laneColA.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                cbLp.leftMargin = dp(8);
+                laneColB.setLayoutParams(cbLp);
+                laneColA.addView(rowHorizon);
+                laneColA.addView(rowBias);
+                laneColB.addView(rowWidth);
+                laneColB.addView(rowSens);
+                laneRowsWrap.addView(laneColA);
+                laneRowsWrap.addView(laneColB);
+            } else {
+                laneRowsWrap.setOrientation(LinearLayout.VERTICAL);
+                laneColA.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                laneColA.addView(rowHorizon);
+                laneColA.addView(rowBias);
+                laneColA.addView(rowWidth);
+                laneColA.addView(rowSens);
+                laneRowsWrap.addView(laneColA);
+            }
+            styleStepperRow(rowHorizon, compact);
+            styleStepperRow(rowBias, compact);
+            styleStepperRow(rowWidth, compact);
+            styleStepperRow(rowSens, compact);
+        }
+        int padH = dp(compact ? 12 : 16);
+        int padV = dp(compact ? 10 : 14);
+        ((LinearLayout) lanePanelView).setPadding(padH, padV, padH, padV);
+        if (laneSub != null) laneSub.setTextSize(compact ? 10 : 11);
+        if (laneBtnRow != null) {
+            for (int i = 0; i < laneBtnRow.getChildCount(); i++) {
+                View v = laneBtnRow.getChildAt(i);
+                if (v instanceof Button) {
+                    Button b = (Button) v;
+                    b.setMinimumHeight(dp(compact ? 44 : 56));
+                    b.setTextSize(compact ? 11 : 12);
+                }
+            }
+        }
+        FrameLayout.LayoutParams lp;
+        if (compact) {
+            lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            lp.setMargins(dp(10), 0, dp(10), dp(10));
+        } else {
+            lp = new FrameLayout.LayoutParams(dp(300), FrameLayout.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+            lp.setMargins(0, 0, dp(14), 0);
+        }
+        lanePanelView.setLayoutParams(lp);
+    }
+
+    private void styleStepperRow(LinearLayout row, boolean compact) {
+        if (row == null || row.getChildCount() < 4) return;
+        int btn = dp(compact ? 40 : 56);
+        int valW = dp(compact ? 40 : 56);
+        row.setPadding(0, dp(compact ? 2 : 4), 0, dp(compact ? 2 : 4));
+        View lab = row.getChildAt(0);
+        if (lab instanceof TextView) ((TextView) lab).setTextSize(compact ? 11 : 13);
+        for (int idx : new int[]{1, 3}) {
+            View v = row.getChildAt(idx);
+            if (v instanceof Button) {
+                v.setLayoutParams(new LinearLayout.LayoutParams(btn, btn));
+                ((Button) v).setMinimumHeight(btn);
+                ((Button) v).setTextSize(compact ? 14 : 16);
+                int p = dp(compact ? 4 : 8);
+                v.setPadding(p, 0, p, 0);
+            }
+        }
+        View val = row.getChildAt(2);
+        if (val instanceof TextView) {
+            ((TextView) val).setTextSize(compact ? 11 : 13);
+            ((TextView) val).setMinimumWidth(valW);
+        }
+    }
+
+    /** Keep the video container clear of the calibration panel (docked right
+     *  in fullscreen, bottom in split-screen) so no part of the picture or
+     *  tap target is covered. */
+    private void applyLanePanelVideoInset() {
+        if (videoContainer == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoContainer.getLayoutParams();
+        if (!lanePanelOpen || lanePanelView == null || lanePanelView.getVisibility() != View.VISIBLE) {
+            lp.setMargins(0, 0, 0, 0);
+            videoContainer.setLayoutParams(lp);
+            return;
+        }
+        boolean compact = isCompactWidth(lastRootWidth > 0 ? lastRootWidth
+                : getWindow().getDecorView().getWidth());
+        if (compact) {
+            int ph = lanePanelView.getHeight();
+            if (ph <= 0) {
+                if (lanePanelView.getWidth() > 0) lanePanelView.post(this::applyLanePanelVideoInset);
+                lp.setMargins(0, 0, 0, 0);
+                videoContainer.setLayoutParams(lp);
+                return;
+            }
+            lp.setMargins(0, 0, 0, ph + dp(18));
+        } else {
+            lp.setMargins(0, 0, dp(320), 0);
+        }
+        videoContainer.setLayoutParams(lp);
+    }
+
     private void toggleSettings() {
         settingsOpen = !settingsOpen;
         if (topBarView != null) topBarView.setVisibility(settingsOpen ? View.VISIBLE : View.GONE);
@@ -1322,6 +1237,8 @@ public class MainActivity extends Activity {
      *  brand, pill, chips and buttons never overlap. Full layout restored
      *  when the window is wide again. */
     private void applyResponsiveLayout(int widthPx, int heightPx) {
+        lastRootWidth = widthPx;
+        lastRootHeight = heightPx;
         float density = getResources().getDisplayMetrics().density;
         float wDp = widthPx / Math.max(0.1f, density);
         boolean compact = wDp < 900f;
@@ -1351,12 +1268,9 @@ public class MainActivity extends Activity {
             // On very narrow panes keep the chips out of the control grid's way.
             chipsRowView.setVisibility(wDp < 440f ? View.GONE : View.VISIBLE);
         }
-        if (lanePanelView != null) {
-            android.view.ViewGroup.LayoutParams lp = lanePanelView.getLayoutParams();
-            if (lp instanceof FrameLayout.LayoutParams) {
-                lp.width = Math.min(dp(300), Math.max(dp(200), widthPx - dp(28)));
-                lanePanelView.setLayoutParams(lp);
-            }
+        if (lanePanelOpen && lanePanelView != null) {
+            applyLanePanelLayout(compact);
+            lanePanelView.post(this::applyLanePanelVideoInset);
         }
         if (cameraStateView != null) cameraStateView.setVisibility(compact ? View.GONE : View.VISIBLE);
         int chipMin = compact ? 0 : dp(96);
@@ -1393,15 +1307,6 @@ public class MainActivity extends Activity {
         flipButton.setTextColor(flipView ? 0xFFE8FFF2 : COLOR_MUTED);
     }
 
-    private void updateSoundButton() {
-        if (soundButton == null) return;
-        soundButton.setText(soundEnabled ? "Sound ON" : "Sound OFF");
-        soundButton.setBackground(soundEnabled
-                ? panelBg(0xD924573C, 12, 0x5966E3A4)
-                : panelBg(0xD11A1F27, 12, 0x33FFFFFF));
-        soundButton.setTextColor(soundEnabled ? 0xFFE8FFF2 : COLOR_MUTED);
-    }
-
     private void updateLdwButton() {
         if (ldwButton == null) return;
         ldwButton.setText(ldwEnabled ? "LDW ON" : "LDW OFF");
@@ -1431,6 +1336,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (surfaceView != null) surfaceView.onResume();
+        if (yuvFlipView != null) yuvFlipView.onResume();
     }
 
     @Override
@@ -1438,6 +1344,7 @@ public class MainActivity extends Activity {
         saveAiState();
         saveLaneCalibState();
         if (surfaceView != null) surfaceView.onPause();
+        if (yuvFlipView != null) yuvFlipView.onPause();
         super.onPause();
     }
 
@@ -1624,251 +1531,6 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** Replicates CmdManager.syncTime() + recToggle(on) from the original app. */
-    private void syncTimeAndStartRecord() {
-        if (camera == null) return;
-        try {
-            Calendar cal = Calendar.getInstance();
-            int year = cal.get(Calendar.YEAR);
-            if (year >= 2018) {
-                byte[] data = {(byte) year, (byte) (year >> 8),
-                        (byte) (cal.get(Calendar.MONTH) + 1),
-                        (byte) cal.get(Calendar.DAY_OF_MONTH),
-                        (byte) cal.get(Calendar.HOUR_OF_DAY),
-                        (byte) cal.get(Calendar.MINUTE),
-                        (byte) cal.get(Calendar.SECOND)};
-                int ret = camera.sendCmd(-1, 11, -1, -1, data.length, data);
-                Log.i(TAG, "syncTime ret=" + ret);
-            }
-            int ret2 = camera.sendCmd(-1, 1, -1, -1, 1, new byte[]{1});
-            Log.i(TAG, "recToggle(on) ret=" + ret2);
-        } catch (Throwable e) {
-            Log.e(TAG, "sync/recToggle failed", e);
-        }
-    }
-
-    private volatile String pendingImei = null;
-    private volatile String pendingActCode = null;
-    private volatile boolean pendingFormat = false;
-
-    private synchronized void initAdasOnce() {
-        try {
-            if (adasModel != null) {
-                try { adasModel.release(); } catch (Throwable ignored) {}
-                adasModel = null;
-            }
-            adasModel = new AdasModel(this);
-            adasModel.setIAdasResultListener(new AdasModel.IAdasResultListener() {
-                @Override public void onResult(DrawInfo info) {
-                    if (info == null) return;
-                    lastLdw = info.getLdwResults() != null ? info.getLdwResults().getState() : -1;
-                    lastFcw = info.getFcwResults() != null ? info.getFcwResults().getState() : -1;
-                    lastSpeed = info.getSpeed();
-                    lastCalib = info.getConfig() != null ? info.getConfig().getIsCalibCredible() : -1;
-                }
-            });
-            // Original backup listener: persist cipher locally + write it back to the dongle.
-            adasModel.setIAdasFilebackupListener(content -> {
-                Log.i(TAG, "adas backup content len=" + (content == null ? null : content.length()));
-                if (content != null) {
-                    getSharedPreferences("adas_cache", MODE_PRIVATE).edit()
-                            .putString("backup_cipher", content)
-                            .putString("secret", content)
-                            .putString("act_code", pendingImei)
-                            .commit();
-                    writeKeyStore(content);
-                }
-            });
-
-            if (pendingFormat) {
-                pendingFormat = false;
-                int fret = camera != null ? camera.sendCmd(-1, 15, -1, -1, 1, new byte[]{1}) : -999;
-                Log.i(TAG, "formatTf ret=" + fret);
-                try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
-            }
-            syncTimeAndStartRecord();
-            String uuid = null;
-            String secretKey = null;
-            for (int attempt = 0; attempt < 12; attempt++) {
-                if (uuid == null) uuid = fetchUuid();
-                if (secretKey == null) secretKey = fetchKey();
-                if (uuid != null && secretKey != null) break;
-                try { Thread.sleep(2000); } catch (InterruptedException ignored) { break; }
-            }
-            String imeiForInit = null;
-            boolean fetchedValid = uuid != null && secretKey != null;
-            if (fetchedValid) {
-                imeiForInit = uuid;
-            } else {
-                // Cached-credentials fallback (setup-once): match by dongle UUID.
-                SharedPreferences sp = getSharedPreferences("adas_cache", MODE_PRIVATE);
-                if (uuid != null && uuid.equals(sp.getString("uuid25", null))) {
-                    imeiForInit = sp.getString("act_code", uuid);
-                    secretKey = sp.getString("backup_cipher", sp.getString("secret", null));
-                    Log.i(TAG, "adas init using cached credentials imei=" + imeiForInit);
-                }
-            }
-            if (imeiForInit == null || secretKey == null) {
-                // First-time activation: SN -> server code -> setUUIDCode -> key.
-                String sn = fetchDvrUid();
-                Log.i(TAG, "activation sn=" + sn);
-                if (sn != null) {
-                    String code = pendingActCode != null ? pendingActCode : httpGetAdasCode(sn);
-                    Log.i(TAG, "activation code=" + code);
-                    if (code != null && setUuidCode(code)) {
-                        imeiForInit = code;
-                        uuid = code; // post-activation UUID25 should read back as this code
-                        for (int attempt = 0; attempt < 8 && secretKey == null; attempt++) {
-                            secretKey = fetchKey();
-                            if (secretKey == null) {
-                                try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
-                            }
-                        }
-                    }
-                }
-            }
-            Log.i(TAG, "adas init imei=" + imeiForInit
-                    + " secret=" + (secretKey == null ? null : secretKey.length() + " chars"));
-            pendingImei = imeiForInit;
-            adasInitOk = imeiForInit != null && secretKey != null
-                    && adasModel.init(imeiForInit, secretKey);
-            Log.i(TAG, "adas init result=" + adasInitOk);
-            if (adasInitOk && imeiForInit != null && secretKey != null) {
-                SharedPreferences.Editor e = getSharedPreferences("adas_cache", MODE_PRIVATE).edit();
-                if (uuid != null) e.putString("uuid25", uuid);
-                e.putString("act_code", imeiForInit);
-                e.putString("secret", secretKey);
-                e.commit();
-                Log.i(TAG, "adas credentials cached for cardless boots");
-            }
-            toast("ADAS init=" + adasInitOk + " imei=" + imeiForInit);
-        } catch (Throwable e) {
-            Log.e(TAG, "adas init failed", e);
-            adasInitOk = false;
-        }
-    }
-
-    /** CmdManager.getDVRUid equivalent: USB command request 26. */
-    private String fetchDvrUid() {
-        if (camera == null) return null;
-        byte[] buffer = new byte[16];
-        int ret = camera.sendCmd(-1, 26, -1, -1, buffer.length, buffer);
-        Log.i(TAG, "fetchDvrUid ret=" + ret);
-        if (ret < 0) return null;
-        boolean allFF = true, all00 = true;
-        for (byte b : buffer) { if (b != (byte) 0xFF) allFF = false; if (b != 0) all00 = false; }
-        if (allFF || all00) return null;
-        StringBuilder sb = new StringBuilder();
-        for (byte b : buffer) {
-            int v = b & 255;
-            if (v < 16) sb.append('0');
-            sb.append(Integer.toHexString(v));
-        }
-        return sb.toString().replace(" ", "");
-    }
-
-    /** HttpRequest.getADASCode equivalent. */
-    private String httpGetAdasCode(String sn) {
-        HttpURLConnection conn = null;
-        try {
-            String url = "http://www.huiying616.com/watch/index.php?r=api/watch/getadascode&"
-                    + "sn=" + URLEncoder.encode(sn, "utf-8") + "&customid=1&version=1";
-            Log.i(TAG, "activation url=" + url);
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.connect();
-            int code = conn.getResponseCode();
-            Log.i(TAG, "activation http=" + code);
-            if (code != 200) return null;
-            java.io.BufferedReader br = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line);
-            br.close();
-            Log.i(TAG, "activation resp=" + sb);
-            JSONObject json = new JSONObject(sb.toString());
-            if (json.getBoolean("status")) {
-                return json.getJSONObject("data").getString("code");
-            }
-            Log.i(TAG, "activation failed resp=" + sb);
-            return null;
-        } catch (Exception e) {
-            Log.e(TAG, "activation http failed", e);
-            return null;
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-    }
-
-    /** CmdManager.setUUIDCode equivalent: USB command request 24. */
-    private boolean setUuidCode(String code) {
-        if (camera == null) return false;
-        if (code != null && code.startsWith("511") && code.length() == 14) {
-            code = code + "0" + "0";
-        }
-        if (code == null || code.length() / 2 > 10) return false;
-        byte[] bt = new byte[16];
-        try {
-            for (int i = 0; i < code.length() / 2; i++) {
-                bt[i] = (byte) Integer.parseInt(code.substring(i * 2, i * 2 + 2), 16);
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "setUuidCode parse failed", e);
-            return false;
-        }
-        int ret = camera.sendCmd(-1, 24, -1, -1, bt.length, bt);
-        Log.i(TAG, "setUuidCode ret=" + ret);
-        return ret >= 0;
-    }
-
-    /** CmdManager.writeKeyStore equivalent: USB command request 22. */
-    private boolean writeKeyStore(String key) {
-        if (camera == null || key == null) return false;
-        int ret = camera.sendCmd(-1, 22, -1, -1, 64, key.getBytes());
-        Log.i(TAG, "writeKeyStore ret=" + ret);
-        return ret >= 0;
-    }
-
-    /** CmdManager.getUUIDCode equivalent: USB command request 25. */
-    private String fetchUuid() {
-        if (camera == null) return null;
-        byte[] buffer = new byte[16];
-        int ret = camera.sendCmd(-1, 25, -1, -1, buffer.length, buffer);
-        Log.i(TAG, "fetchUuid ret=" + ret);
-        if (ret < 0) return null;
-        boolean allFF = true, all00 = true;
-        for (byte b : buffer) { if (b != (byte) 0xFF) allFF = false; if (b != 0) all00 = false; }
-        if (allFF || all00) { Log.i(TAG, "fetchUuid invalid (filler)"); return null; }
-        StringBuilder sb = new StringBuilder();
-        for (byte b : buffer) {
-            int v = b & 255;
-            if (v < 16) sb.append('0');
-            sb.append(Integer.toHexString(v));
-        }
-        String uid = sb.toString().replace(" ", "").toUpperCase().substring(0, buffer.length);
-        if (uid.startsWith("511") && uid.length() > 14) {
-            return "@" + uid.substring(0, 14);
-        }
-        return uid;
-    }
-
-    /** CmdManager.readKeyStore equivalent: USB command request 23. */
-    private String fetchKey() {
-        if (camera == null) return null;
-        byte[] buffer = new byte[64];
-        int ret = camera.sendCmd(-1, 23, -1, -1, buffer.length, buffer);
-        Log.i(TAG, "fetchKey ret=" + ret);
-        if (ret < 0) return null;
-        boolean allFF = true, all00 = true;
-        for (byte b : buffer) { if (b != (byte) 0xFF) allFF = false; if (b != 0) all00 = false; }
-        if (allFF || all00) { Log.i(TAG, "fetchKey invalid (filler)"); return null; }
-        return new String(buffer).trim();
-    }
-
     private File plantMarkers() throws Exception {
         File base = Environment.getExternalStorageDirectory();
         File androidDir = new File(base, "Android");
@@ -1912,17 +1574,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
-        if (intent != null && intent.getStringExtra("actcode") != null) {
-            pendingActCode = intent.getStringExtra("actcode");
-            Log.i(TAG, "actcode from new intent: " + pendingActCode);
-            adasHandler.post(() -> initAdasOnce());
-        }
-    }
-
     private void toast(String msg) {
         runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
     }
@@ -1930,13 +1581,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         try { if (locationManager != null) locationManager.removeUpdates(locationListener); } catch (Throwable ignored) {}
-        try { if (toneGen != null) toneGen.release(); } catch (Throwable ignored) {}
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
         ui.removeCallbacks(statusTick);
         ui.removeCallbacks(watchdog);
         saveAiState();
         saveLaneCalibState();
-        try { if (adasModel != null) adasModel.release(); } catch (Throwable ignored) {}
         if (adasThread != null) adasThread.quitSafely();
         if (detectThread != null) detectThread.quitSafely();
         try {

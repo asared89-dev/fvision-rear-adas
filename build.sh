@@ -35,11 +35,11 @@ aapt2 link -o build/app-unsigned.apk -I "$AJAR" \
 
 echo "== javac =="
 find src build/gen -name '*.java' > build/sources.txt
-javac --release 8 -cp "$AJAR:libs-compile/jsr305-3.0.2.jar:libs-compile/annotations-13.0.jar:libs-compile/okhttp-3.14.9.jar:libs-compile/okio-1.17.2.jar:libs-tflite/aar/classes.jar:libs-tflite/api/classes.jar" -d build/classes @build/sources.txt
+javac --release 8 -cp "$AJAR:libs-compile/jsr305-3.0.2.jar:libs-compile/annotations-13.0.jar:libs-tflite/aar/classes.jar:libs-tflite/api/classes.jar" -d build/classes @build/sources.txt
 
 echo "== d8 =="
 jar cf build/classes.jar -C build/classes .
-d8 --lib "$AJAR" --min-api 26 --output build/dex build/classes.jar libs-compile/okhttp-3.14.9.jar libs-compile/okio-1.17.2.jar libs-tflite/aar/classes.jar libs-tflite/api/classes.jar
+d8 --lib "$AJAR" --min-api 26 --output build/dex build/classes.jar libs-tflite/aar/classes.jar libs-tflite/api/classes.jar
 
 echo "== add dex + native lib =="
 python3 add_to_apk.py build/app-unsigned.apk build/dex/classes.dex lib/armeabi-v7a

@@ -361,8 +361,7 @@ public class VehicleDetector {
             int idx = 0;
             if (yuv) {
                 ensureSampleMaps(c.w, c.h);
-                ensureSampleMaps(c.w, c.h);
-            byte[] d = c.data;
+                byte[] d = c.data;
                 int iw = c.w, ih = c.h, cw = iw / 2;
                 int vOff = iw * ih, uOff = vOff + cw * (ih / 2);
                 for (int y = 0; y < inH; y++) {
@@ -822,7 +821,6 @@ public class VehicleDetector {
         rearDistanceM = rearVeh.isEmpty() ? -1f : rearDist;
         rearCollisionWarning = rearWarn;
         rearTtcSec = (rearWarn && rearTtc > 0 && rearTtc < 60f) ? rearTtc : -1f;
-        rearWarnLabel = rearWarnLabel;
         overtakeWarning = overt;
         overtakeSide = overt ? overtSide : 0;
         overtakeTtcSec = overt ? overtTtc : -1f;
@@ -1048,10 +1046,13 @@ public class VehicleDetector {
             boolean gapRisk = vMs > 5f && t.distanceM > 0
                     && t.distanceM < vMs * 1.2f && h > 0.06f
                     && (t.dhDt > 0.02f || (t.closingMps > 0.6f && t.dhDt > 0.008f));
-            // Very close follower even at low/unknown speed: only needs a
-            // slight positive closing rate.
-            boolean closeRisk = vMs > 2f && t.distanceM > 0
-                    && t.distanceM < Math.max(4.0f, vMs * 0.35f) && h > 0.10f
+            // Very close follower even at low/unknown ego speed: only needs a
+            // slight positive closing rate. With a valid low speed the limit
+            // scales slightly; at standstill or unknown GPS the fixed 4 m
+            // close-range rule still protects against a follower about to hit.
+            float closeLimitM = vMs > 2f ? Math.max(4.0f, vMs * 0.35f) : 4.0f;
+            boolean closeRisk = t.distanceM > 0
+                    && t.distanceM < closeLimitM && h > 0.10f
                     && t.dhDt > 0.008f;
             boolean candidate = t.bottom > 0.45f && (ttcRisk || gapRisk || closeRisk);
             // Require two consecutive classifications so a single noisy box

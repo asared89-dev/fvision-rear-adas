@@ -48,6 +48,11 @@ public class OverlayView extends View {
     private final Paint calibPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint calibFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint calibText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint osdText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final java.util.List<RectF> placedTags = new java.util.ArrayList<>();
+    private final RectF tagRectCandidate = new RectF();
+    /** GPS ego speed for the upright HUD badge that replaces the camera OSD. */
+    private volatile float hudSpeedKmh = -1f;
     private final Path lanePath = new Path();
     private final RectF tmpRect = new RectF();
 
@@ -132,6 +137,13 @@ public class OverlayView extends View {
         calibText.setColor(0xFFFFFFFF);
         calibText.setTypeface(Typeface.DEFAULT_BOLD);
         calibText.setTextAlign(Paint.Align.CENTER);
+
+        osdText.setTypeface(Typeface.DEFAULT_BOLD);
+        osdText.setColor(0xCCEAF7FF);
+    }
+
+    public void setHudSpeed(float kmh) {
+        hudSpeedKmh = kmh;
     }
 
     public void setAdasOn(boolean on) {
@@ -229,6 +241,11 @@ public class OverlayView extends View {
 
         if (calibMode || calibGuideValid) drawLaneCalib(canvas, w, h);
 
+        // Replace the camera's burned-in OSD (mirrored when the view is
+        // flipped, and on its own stale clock) with an upright app-rendered
+        // speed + system-clock badge in the same corner.
+        drawCameraOsdCover(canvas);
+
         if (!adasOn) return;
 
         // --- lane overlay -------------------------------------------------
@@ -298,6 +315,7 @@ public class OverlayView extends View {
             ldwSide = r.warningSide;
         }
 
+        placedTags.clear();
         if (dets != null) {
             for (VehicleDetector.Detection d : dets) {
                 if (d == null) continue;
@@ -337,18 +355,34 @@ public class OverlayView extends View {
                 tagText.setTextSize(dp(11));
                 float tw = tagText.measureText(text) + dp(12);
                 float th = dp(19);
-                float tagX = Math.max(dp(2), l);
-                // Keep the tag inside the screen and clear of the top bar:
-                // if there is no room above the box, draw it inside the box.
-                if (tagX + tw > w - dp(2)) tagX = Math.max(dp(2), w - tw - dp(2));
+                float minTx = vidOX + dp(2);
+                float maxTx = Math.max(minTx, vidOX + vidW - tw - dp(2));
+                float tagX = Math.max(minTx, Math.min(l, maxTx));
+                // Default position: above the box (or inside its bottom edge
+                // in compact split-screen panes). Try a few alternatives so
+                // closely spaced boxes do not overprint each other's tags.
                 float tagY = t - th - dp(2);
                 if (tagY < h * 0.085f) tagY = t + dp(2);
                 if (compact) {
-                    // Narrow pane: top area is crowded by the brand card;
-                    // put the tag inside the bottom of the box instead.
                     float insideBottom = b - th - dp(4);
                     if (insideBottom > t + dp(2)) tagY = insideBottom;
                 }
+                float step = th + dp(2);
+                float[] candidates = {
+                        tagY, tagY - step, tagY - 2f * step,
+                        t + dp(2), b + dp(2), t - th - dp(2), b - th - dp(4)
+                };
+                float placedY = clampTagY(tagY, th, h);
+                for (float cy : candidates) {
+                    float yy = clampTagY(cy, th, h);
+                    tagRectCandidate.set(tagX, yy, tagX + tw, yy + th);
+                    if (!overlapsPlacedTag(tagRectCandidate)) {
+                        placedY = yy;
+                        break;
+                    }
+                }
+                tagY = placedY;
+                placedTags.add(new RectF(tagX, tagY, tagX + tw, tagY + th));
                 tagPaint.setColor(color);
                 tmpRect.set(tagX, tagY, tagX + tw, tagY + th);
                 canvas.drawRoundRect(tmpRect, dp(5), dp(5), tagPaint);
@@ -566,6 +600,63 @@ public class OverlayView extends View {
     }
     private float mapNormY(float normY) {
         return vidOY + normY * vidH;
+    }
+
+    private float clampTagY(float y, float th, int h) {
+        float minY = dp(2);
+        float maxY = Math.max(minY, h - th - dp(2));
+        return y < minY ? minY : (y > maxY ? maxY : y);
+    }
+
+    private boolean overlapsPlacedTag(RectF r) {
+        for (RectF o : placedTags) {
+            if (r.left < o.right && r.right > o.left
+                    && r.top < o.bottom && r.bottom > o.top) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Covers the camera's burned-in OSD strip (raw bottom-left, mirrored to
+     * bottom-right when the view is flipped) and renders the same information
+     * upright using the app's GPS speed and current system clock.
+     */
+    private void drawCameraOsdCover(Canvas canvas) {
+        if (vidW < 120f || vidH < 80f) return;
+        float rawX0 = 0f, rawX1 = 0.395f, rawY0 = 0.940f, rawY1 = 1.0f;
+        float sx0 = mapNormX(rawX0), sx1 = mapNormX(rawX1);
+        float left = Math.max(vidOX, Math.min(sx0, sx1));
+        float right = Math.min(vidOX + vidW, Math.max(sx0, sx1));
+        float top = mapNormY(rawY0);
+        float bottom = Math.min(vidOY + vidH, mapNormY(rawY1));
+        if (right - left < 8f || bottom - top < 8f) return;
+
+        // Opaque, otherwise the bright burned-in text ghosts through.
+        bannerBg.setColor(0xFF0A0E14);
+        canvas.drawRect(left, top, right, bottom, bannerBg);
+
+        String speed = hudSpeedKmh < 0
+                ? "-- km/h"
+                : String.format(java.util.Locale.US, "%.0f km/h", hudSpeedKmh);
+        String clock = new java.text.SimpleDateFormat("yyyy/MM/dd HH:mm:ss",
+                java.util.Locale.US).format(new java.util.Date());
+        String text = speed + "  " + clock;
+        float textH = bottom - top;
+        float size = Math.max(dp(12), Math.min(dp(18), textH * 0.62f));
+        float avail = (right - left) - dp(16);
+        // On the flipped (default) view this strip sits bottom-right under
+        // the Settings button; keep the clock left-aligned inside the strip
+        // so it never runs under the button.
+        if (flipped && avail > dp(120)) avail -= dp(96);
+        osdText.setTextSize(size);
+        float tw = osdText.measureText(text);
+        if (tw > avail && tw > 0) {
+            osdText.setTextSize(Math.max(dp(10), size * avail / tw));
+        }
+        osdText.setTextAlign(Paint.Align.LEFT);
+        float tx = left + dp(10);
+        float baseline = top + textH * 0.72f;
+        canvas.drawText(text, tx, baseline, osdText);
     }
 
     private void drawBanner(Canvas canvas, int w, int h, String text, int bgColor, int textColor) {
