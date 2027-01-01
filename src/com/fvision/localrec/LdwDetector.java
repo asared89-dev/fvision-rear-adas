@@ -44,8 +44,10 @@ public class LdwDetector {
     private static final float MAX_LANE_EDGE_OVERHANG = 64f;
 
     private static final int CALIB_MIN = 24;     // frames for initial calibration (~1-2 s)
-    private static final int CALIB_WINDOW = 120; // rolling window of valid samples
-    private static final int CALIB_REFINE = 8;   // recompute medians every N new samples
+    private static final int CALIB_WINDOW = 480; // long rolling window of valid samples;
+                                                 // long enough that a lane change/curve
+                                                 // cannot drag the median for ~tens of s
+    private static final int CALIB_REFINE = 240; // recompute medians rarely once calibrated
 
     private static final int MAX_CAND = 6;
 

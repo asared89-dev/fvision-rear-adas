@@ -36,7 +36,9 @@ video stream. No TF card, dongle license, or network needed at runtime.
   is detected. Tolerates **dashed lane lines**
   (including alternating left/right dash phases), shoulder/vegetation clutter,
   brief occlusions and sudden lane shifts, with **auto-calibration** (horizon
-  row, lane width, camera mounting bias learned online). The scan trapezoid
+  row, lane width, camera mounting bias learned online from a long stable
+  sample window, refined slowly after initial lock so a lane change or curve
+  cannot drag the calibration). The scan trapezoid
   reaches near the horizon and accepts wide lanes (up to 360 px, with wider
   search gates and off-frame bottom edges), plus a **manual
   calibration panel** with ruler guide (Horizon / Center shift / Width adj /
